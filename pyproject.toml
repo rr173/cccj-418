@@ -13,6 +13,7 @@ dependencies = []
 park-sound-server = "park_sound.server:main"
 park-sound-station = "park_sound.station:main"
 park-sound-admin = "park_sound.admin:main"
+park-sound-console = "park_sound.console:main"
 
 [tool.setuptools]
 packages = ["park_sound"]

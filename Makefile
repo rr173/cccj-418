@@ -1,4 +1,4 @@
-.PHONY: compile test demo demo-example demo-all clean
+.PHONY: compile test demo demo-example demo-all demo-trial clean
 
 PYTHON ?= python3
 
@@ -25,6 +25,9 @@ demo-autonomous:
 
 demo-all:
 	$(PYTHON) -m park_sound.demo --case all
+
+demo-trial:
+	$(PYTHON) -m park_sound.demo --case trial
 
 demo: demo-all
 

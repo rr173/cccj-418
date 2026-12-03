@@ -31,7 +31,10 @@ python3 -m park_sound.demo --case retransmit
 # 只运行活动用声许可场景（额度/定账/取消/重启）
 python3 -m park_sound.demo --case permit
 
-# 运行完整自动化测试（72 个测试，包含真实子进程场景、许可业务与巡查业务）
+# 只运行现场试音场景（两个独立控制台、断网试音、上报、交回、重启）
+python3 -m park_sound.demo --case trial
+
+# 运行完整自动化测试（102 个测试，包含真实子进程场景、许可业务、巡查业务与试音业务）
 python3 -m unittest discover -s tests -v
 ```
 
@@ -46,9 +49,9 @@ make demo
 最近一次完整验证结果：
 
 ```text
-Ran 72 tests in ~31s
+Ran 102 tests in ~38s
 OK
-[demo] ALL CASES PASSED（autonomous/retransmit/no-pending/custody/restart/permit）
+[demo] ALL CASES PASSED（autonomous/retransmit/no-pending/custody/restart/permit/trial）
 ```
 
 ## 题目示例对应的三个验证分支
@@ -175,6 +178,27 @@ python3 -m park_sound.admin announcements
 python3 -m park_sound.admin announcements --minute 0
 ```
 
+### 5. 分别启动两个独立的模拟控制台（试音）
+
+每个终端一个；各自拥有独立状态目录、控制端口和可独立推进的测试时钟：
+
+```bash
+PYTHONPATH=/workspace python3 -m park_sound.console --console-id L1 \
+  --server http://127.0.0.1:8765 \
+  --state-dir /tmp/park-manual/consoles/L1 \
+  --control-port 8901 --initial-test-clock 0
+
+PYTHONPATH=/workspace python3 -m park_sound.console --console-id L2 \
+  --server http://127.0.0.1:8765 \
+  --state-dir /tmp/park-manual/consoles/L2 \
+  --control-port 8902 --initial-test-clock 0
+```
+
+`POST /control/disconnect` / `connect` 模拟断联与恢复，`POST /control/clock` 独立推进
+公园分钟，`POST /control/trial` 做一次离线试音，`POST /control/return` 本地交回。
+写入各自 `<state-dir>/console-state.json`，重启后授权、操作号回执、试音记录和测试
+时钟都保留。完整说明见 [docs/TRIAL_API.md](docs/TRIAL_API.md)。
+
 ## 隔离证据流程
 
 登记一个有界区间的隔离证据：
@@ -245,6 +269,12 @@ python3 -m park_sound.admin isolate --station A \
 | `POST` | `/v1/patrol/claims` | 领取连续待复核告警秒段（允许重叠；同号同内容幂等，改内容 409） |
 | `POST` | `/v1/patrol/claims/<id>/return` | 交回领取单，返回计入/未计入秒段（重复交回返回首次结果） |
 | `GET` | `/v1/patrol/claims`、`/v1/patrol/claims/<id>` | 领取单列表/回执（含原领取内容与首次交回结果） |
+| `POST` | `/v1/admin/trials/allocations` | 为已有许可一次性设定试音总次数（同号同值幂等，改值 409） |
+| `GET` | `/v1/trials/allocations`、`/v1/trials/allocations/{permit_id}` | 试音总次数、已确认使用、保留、仍可发放，以及逐授权视图 |
+| `POST` | `/v1/trials/grants` | 工作人员凭唯一申请号在当前逻辑分钟向指定控制台发放若干次（同号同内容返回原授权） |
+| `GET` | `/v1/trials/grants`、`/v1/trials/grants/{request_id}` | 授权列表/回执（控制台、有效分钟、交回状态） |
+| `POST` | `/v1/trials/reports` | 控制台联网上报已用次数（重复/延迟/乱序安全，已确认用量不回退） |
+| `POST` | `/v1/trials/returns` | 确认交回：把未上报已用计入、只释放确实未用部分，重复交回冻结首次结果 |
 
 站点本地控制接口（不经过服务器）：
 
@@ -257,6 +287,20 @@ python3 -m park_sound.admin isolate --station A \
 | `POST` | `/control/disconnect` | 模拟站点上行断开（本地 outbox 保留） |
 | `POST` | `/control/connect` | 恢复上行并立即重试 |
 | `POST` | `/control/shutdown` | 优雅停止站点进程 |
+
+模拟控制台本地控制接口（独立进程，断网可用）：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| `GET` | `/control/health`、`/control/state`、`/control/export` | 健康、本地授权/试音/操作号与公园分钟视图、完整持久状态导出 |
+| `POST` | `/control/clock` | 独立推进控制台测试时钟（只增不减、重启不倒退） |
+| `POST` | `/control/authorization` | 采用服务器发放结果；已交回/用尽的旧授权投递不会恢复使用权 |
+| `POST` | `/control/fetch` | 从服务器按申请号拉取并采用授权（迟到消息的正常路径） |
+| `POST` | `/control/trial` | 按授权试音：持久记录一次模拟播放，`operation_id` 唯一；同号同内容重送回原回执，改内容 409 |
+| `POST` | `/control/return` | 本地交回：立即停止使用；重复交回返回首次结果；联网时顺带确认服务器 |
+| `POST` | `/control/report` | 上报本地已用与未确认交回（失败可重试，服务端 `max` 归并） |
+| `POST` | `/control/disconnect`、`/control/connect`、`/control/poll` | 模拟上行断开/恢复、主动刷新公园分钟 |
+| `POST` | `/control/shutdown` | 优雅停止控制台进程 |
 
 ## 活动用声许可（赞助额度与核销）
 
@@ -349,6 +393,74 @@ python3 -m park_sound.admin --server http://127.0.0.1:8765 claim-show JOB-77
 - 可运行验证：`python3 -m unittest tests.test_patrol -v`（25 个测试，含真实 HTTP 面
   与重启恢复）。
 
+## 现场试音（可断网控制台、离线授权与精确次数）
+
+现场活动期间，工作人员用**独立模拟控制台进程**做短促试音。试音次数是独立预算，
+与赞助额度、公告核销完全不共享计数；管理员为已有用声许可一次性设定非负整数总次数，
+工作人员凭唯一申请号把其中若干次领到一个指定控制台。完整接口契约、错误码与计数
+不变量见 [docs/TRIAL_API.md](docs/TRIAL_API.md)。
+
+```bash
+# 0) 先有活动许可（见上一节）；假设 PERMIT-EVENT-A 覆盖分钟 [2,8)
+# 1) 管理员一次性设定试音总次数（同许可同值幂等，改值 409）
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  trial-allocate --permit-id PERMIT-EVENT-A --total 8
+
+# 2) 把服务逻辑分钟推到许可时段内的 2，再向控制台 L1 领取 3 次
+python3 -m park_sound.admin --server http://127.0.0.1:8765 clock --minute 2
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  trial-grant --request-id REQ-A --permit-id PERMIT-EVENT-A --console L1 --count 3
+
+# 3) 启动两个可分别运行、断联、重启的模拟控制台（各自独立端口/状态目录）
+PYTHONPATH=/workspace python3 -m park_sound.console --console-id L1 \
+  --server http://127.0.0.1:8765 --state-dir /tmp/park/L1 --control-port 8901
+PYTHONPATH=/workspace python3 -m park_sound.console --console-id L2 \
+  --server http://127.0.0.1:8765 --state-dir /tmp/park/L2 --control-port 8902
+
+# 4) 控制台拉取授权（也可由 POST /control/authorization 收到投递）
+curl -s http://127.0.0.1:8901/control/fetch -H 'Content-Type: application/json' \
+  -d '{"request_id":"REQ-A"}'
+
+# 5) 断网后照常试音：试音号唯一，同号同内容重送返回原回执
+curl -s http://127.0.0.1:8901/control/disconnect -H 'Content-Type: application/json' -d '{}'
+curl -s http://127.0.0.1:8901/control/trial -H 'Content-Type: application/json' \
+  -d '{"operation_id":"OP-A1","request_id":"REQ-A","level_db":62}'
+curl -s http://127.0.0.1:8901/control/trial -H 'Content-Type: application/json' \
+  -d '{"operation_id":"OP-A1","request_id":"REQ-A","level_db":62}'   # 原回执
+
+# 6) 断联时用控制台测试时钟独立推进公园分钟（只增不减、重启不倒退）
+curl -s http://127.0.0.1:8901/control/clock -H 'Content-Type: application/json' -d '{"minute":3}'
+
+# 7) 联网上报已用，然后交回；交回前未上报的已用也可结算
+curl -s http://127.0.0.1:8901/control/connect -H 'Content-Type: application/json' -d '{}'
+curl -s http://127.0.0.1:8901/control/report -H 'Content-Type: application/json' -d '{}'
+curl -s http://127.0.0.1:8901/control/return -H 'Content-Type: application/json' \
+  -d '{"request_id":"REQ-A"}'
+
+# 8) 管理查询：总次数、已确认使用、保留、仍可发放、逐授权控制台/有效分钟/交回
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  trial-allocation --permit-id PERMIT-EVENT-A
+```
+
+核心规则落点：
+
+- **只在有效分钟发放**：领取要求服务的当前逻辑分钟落在许可仍绑定的半开时段内；
+  每份授权的唯一有效分钟就是当时分钟，且只对指定控制台可用。
+- **过期/断联仍保留**：服务器为已发放且未确认交回的授权保留可能用掉的次数，
+  即使授权已过期或控制台一直断联；交回时只把确实未用的部分释放回本场活动。
+- **一次试音 = 一条持久模拟播放**：`operation_id` 在本控制台唯一；同号同内容成功
+  重送返回原回执（包括次数已用尽的离线重送），同号改内容 409。
+- **交回即停用**：控制台本地交回后立即拒绝新试音；重复交回返回第一份回执；
+  过期后也能交回并结清。
+- **迟到消息不能复活**：交回后的旧授权不能再试音，服务端同申请号重送只返回原授权。
+- **上报/交回可重复、延迟、乱序**：已确认用量只增不减（`max` 归并，回退 409），
+  交回只释放一次；交回消息携带的未上报已用也计入已确认用量。
+- **重启一致**：服务器与两个控制台都以原子 JSON 落盘各自状态，重启后计数、回执、
+  测试时钟与交回状态都不丢；已确认用量不回退。
+- **独立预算**：试音计数不触碰任何赞助账户、许可分钟核销或收费台账。
+- 可运行验证：`python3 -m unittest tests.test_trial tests.test_trial_process -v`
+  与 `python3 -m park_sound.demo --case trial`。
+
 ## 关键正确性设计
 
 ### 1. 覆盖契约按分钟不可变
@@ -408,14 +520,18 @@ park_sound/
   protocol.py         # HTTP JSON 客户端/健康等待
   server.py           # 服务器进程、HTTP API、证据对账、顺序 publisher、许可业务、巡查业务、仪表盘
   station.py          # 三个独立站点进程共用的代理实现、durable outbox、生成器/控制 API
-  admin.py            # 管理员 CLI（含 account-register/permit-apply/permits/permit-cancel 与巡查命令）
-  demo.py             # 多进程场景编排与题目示例验证（含 permit 场景）
+  console.py          # 独立模拟控制台进程（离线授权、试音、交回、测试时钟）
+  trial.py            # 试音计数规则、授权/发放校验与视图
+  admin.py            # 管理员 CLI（含 account-register/permit-apply/permits/permit-cancel、试音与巡查命令）
+  demo.py             # 多进程场景编排与题目示例验证（含 permit/trial 场景）
 tests/
   test_core.py        # 采集/聚合纯规则测试
   test_permit_rules.py    # 许可预留可行性与定账纯规则测试
   test_permit_business.py # 许可服务事务 + 真实 HTTP 面测试
   test_permit_process.py  # 许可真实子进程/重启场景测试
   test_patrol.py          # 巡查校准/告警/领取交回/失效/重启 + 真实 HTTP 面测试
+  test_trial.py           # 试音计数/发放/断网试音/上报/交回/重启 + 真实 HTTP 面测试
+  test_trial_process.py   # 试音真实子进程场景（1 server + 2 console + 重启）
   test_server_runtime.py
   test_process_scenarios.py
 scripts/
@@ -424,4 +540,5 @@ docs/
   DESIGN.md           # 状态机和不变量说明
   PERMIT_API.md       # 活动用声许可接口用法、规则与错误码
   PATROL_API.md       # 巡查接口用法、规则与错误码
+  TRIAL_API.md        # 现场试音接口、计数不变量、断网语义与 CLI
 ```

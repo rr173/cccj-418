@@ -98,6 +98,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("permit_id")
     p_cancel.add_argument("--reason", default="administrator cancel")
 
+    # -------------------------------------------------------------- event trials
+    p_trial_alloc = sub.add_parser(
+        "trial-allocate", help="set the event's non-negative integer trial total (once per permit)"
+    )
+    p_trial_alloc.add_argument("--permit-id", required=True)
+    p_trial_alloc.add_argument("--total", type=int, required=True, help="non-negative integer total trial count")
+
+    p_trial_alloc_view = sub.add_parser(
+        "trial-allocation", help="show one permit's trial counters and authorizations"
+    )
+    p_trial_alloc_view.add_argument("--permit-id", required=True)
+
+    sub.add_parser("trial-allocations", help="list every permit's trial allocation")
+
+    p_trial_grant = sub.add_parser(
+        "trial-grant", help="grant some trials to a console at the current logical minute"
+    )
+    p_trial_grant.add_argument("--request-id", required=True)
+    p_trial_grant.add_argument("--permit-id", required=True)
+    p_trial_grant.add_argument("--console", required=True, dest="console_id")
+    p_trial_grant.add_argument("--count", type=int, required=True)
+
+    p_trial_grants = sub.add_parser("trial-grants", help="list trial grants")
+    p_trial_grants.add_argument("--permit-id", default=None)
+
+    p_trial_show = sub.add_parser("trial-grant-show", help="show one trial grant by request id")
+    p_trial_show.add_argument("--request-id", required=True)
+
+    p_trial_report = sub.add_parser("trial-report", help="report a console's used trials to the server")
+    p_trial_report.add_argument("--request-id", required=True)
+    p_trial_report.add_argument("--console", required=True, dest="console_id")
+    p_trial_report.add_argument("--used", type=int, required=True)
+
+    p_trial_return = sub.add_parser("trial-return", help="confirm a trial grant's return on the server")
+    p_trial_return.add_argument("--request-id", required=True)
+    p_trial_return.add_argument("--console", default=None, dest="console_id")
+    p_trial_return.add_argument("--used", type=int, default=None)
+
     # ------------------------------------------------------------- patrol work
     p_cal = sub.add_parser("calibration-register", help="register a patrol calibration sheet over announced minutes")
     p_cal.add_argument("--calibration-id", required=True)
@@ -249,6 +287,72 @@ def main(argv: list[str] | None = None) -> int:
                     timeout=args.timeout,
                 )
             )
+        elif args.command == "trial-allocate":
+            print_json(
+                post_json(
+                    server,
+                    "/v1/admin/trials/allocations",
+                    {"permit_id": args.permit_id, "total_trials": args.total},
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "trial-allocation":
+            print_json(
+                get_json(
+                    server,
+                    f"/v1/trials/allocations/{args.permit_id}",
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "trial-allocations":
+            print_json(get_json(server, "/v1/trials/allocations", timeout=args.timeout))
+        elif args.command == "trial-grant":
+            print_json(
+                post_json(
+                    server,
+                    "/v1/trials/grants",
+                    {
+                        "request_id": args.request_id,
+                        "permit_id": args.permit_id,
+                        "console_id": args.console_id,
+                        "count": args.count,
+                    },
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "trial-grants":
+            print_json(
+                get_json(
+                    server,
+                    "/v1/trials/grants",
+                    timeout=args.timeout,
+                    query={"permit_id": args.permit_id},
+                )
+            )
+        elif args.command == "trial-grant-show":
+            print_json(
+                get_json(server, f"/v1/trials/grants/{args.request_id}", timeout=args.timeout)
+            )
+        elif args.command == "trial-report":
+            print_json(
+                post_json(
+                    server,
+                    "/v1/trials/reports",
+                    {
+                        "request_id": args.request_id,
+                        "console_id": args.console_id,
+                        "used_units": args.used,
+                    },
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "trial-return":
+            payload: dict[str, Any] = {"request_id": args.request_id}
+            if args.console_id is not None:
+                payload["console_id"] = args.console_id
+            if args.used is not None:
+                payload["used_units"] = args.used
+            print_json(post_json(server, "/v1/trials/returns", payload, timeout=args.timeout))
         elif args.command == "calibration-register":
             print_json(
                 post_json(

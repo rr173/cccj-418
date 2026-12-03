@@ -57,6 +57,17 @@ from .permit import (
 )
 from .patrol import PatrolService
 from .store import append_jsonl, read_jsonl, write_json_atomic
+from .trial import (
+    allocation_accounting,
+    allocation_view,
+    canonical_grant_content,
+    content_digest as trial_content_digest,
+    grant_view,
+    validate_count,
+    validate_total_trials,
+    validate_trial_id,
+    validate_used_units,
+)
 
 LOGGER = logging.getLogger("park_sound.server")
 
@@ -155,6 +166,7 @@ class ServerRuntime:
         self.final_log = self.data_dir / "final-announcements.jsonl"
         self.interim_log = self.data_dir / "interim-announcements.jsonl"
         self.permit_log = self.data_dir / "permit-events.jsonl"
+        self.trial_log = self.data_dir / "trial-events.jsonl"
         self.state_path = self.data_dir / "server-state.json"
         self.interim_dir.mkdir(parents=True, exist_ok=True)
         self.final_dir.mkdir(parents=True, exist_ok=True)
@@ -176,6 +188,7 @@ class ServerRuntime:
             "accounts": {},
             "permits": {},
             "charge_ledger": [],
+            "trial_allocations": {},
         }
         self.state.setdefault("current_minute", self.initial_minute)
         self.state.setdefault("publication_cursor", self.initial_minute)
@@ -186,6 +199,7 @@ class ServerRuntime:
         self.state.setdefault("accounts", {})
         self.state.setdefault("permits", {})
         self.state.setdefault("charge_ledger", [])
+        self.state.setdefault("trial_allocations", {})
 
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -281,8 +295,13 @@ class ServerRuntime:
                 "final_minutes": sorted(self.finals),
                 "accounts": len(self.state["accounts"]),
                 "permits": len(self.state["permits"]),
+                "trial_allocations": len(self.state["trial_allocations"]),
                 "calibrations": len(self.patrol.state["calibrations"]),
                 "patrol_claims": len(self.patrol.state["claims"]),
+                # The authoritative park minute a console caches.  Consoles that
+                # later go offline extrapolate from this value with their own
+                # monotonic test clock.
+                "park_minute": int(self.state["current_minute"]),
             }
 
     def list_schedule(self, station: str | None = None) -> dict[str, Any]:
@@ -1135,10 +1154,391 @@ class ServerRuntime:
             return self.finals.get(validate_minute(minute, "minute"))
 
     # ==============================================================
-    # Patrol inspections: calibration sheets, calibrated alert view,
-    # claim/return work flow.  This is a read model over finals; it
-    # never mutates announcements, records or permit settlement.
+    # Event trials (试音): an administrator-set total count per permit,
+    # staff grants to a named console at the current logical minute,
+    # offline console usage reports and confirmed returns.
+    #
+    # Trial counts are a budget independent from sponsor quotas and
+    # announcement write-offs: no account, permit minute or charge row is
+    # ever touched here.
     # ==============================================================
+
+    def _permit_binding_locked(self, permit_id: str) -> dict[str, Any]:
+        """Return the existing permit; trial grants need a live binding interval."""
+        permit = self.state["permits"].get(permit_id)
+        if permit is None:
+            raise ProtocolError(f"unknown permit {permit_id!r}; set up the permit first", 404)
+        return permit
+
+    def _permit_binding_interval_locked(self, permit: dict[str, Any]) -> tuple[int, int]:
+        # ``permit_live_end`` already shrinks the interval at the cancellation
+        # effective minute while never growing past the approved end.
+        return int(permit["start_minute"]), permit_live_end(permit)
+
+    def allocate_trials(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Set the event's non-negative integer trial total exactly once.
+
+        Same permit + same total replays the original allocation (200).  A
+        different total, or any further change, is rejected with 409: the
+        approved total is fixed for the event.
+        """
+        if not isinstance(payload, dict):
+            raise ProtocolError("trial allocation must be a JSON object")
+        permit_id = validate_trial_id(
+            first_present(payload, ("permit_id", "license_id", "id")), "permit_id"
+        )
+        total = validate_total_trials(
+            first_present(payload, ("total_trials", "total", "count", "trials"))
+        )
+        with self.lock:
+            permit = self._permit_binding_locked(permit_id)
+            # Keep the permit's own activity boundary in the response: trial
+            # counts only make sense while the event exists.
+            start, end = self._permit_binding_interval_locked(permit)
+            existing = self.state["trial_allocations"].get(permit_id)
+            if existing is not None:
+                if int(existing["total_trials"]) == total:
+                    return allocation_view(existing, int(self.state["current_minute"])), 200
+                raise ProtocolError(
+                    f"permit {permit_id!r} already has a fixed trial total of "
+                    f"{existing['total_trials']}; the count cannot be changed",
+                    409,
+                    code="TRIAL_QUOTA_CONFLICT",
+                )
+
+            allocation = {
+                "permit_id": permit_id,
+                "total_trials": total,
+                "created_at": utc_now_iso(),
+                "created_at_epoch": time.time(),
+                "permit_start_minute": start,
+                "permit_end_minute": end,
+                "authorizations": {},
+            }
+            self.state["trial_allocations"][permit_id] = allocation
+            append_jsonl(
+                self.trial_log,
+                {
+                    "event": "trial_allocated",
+                    "permit_id": permit_id,
+                    "total_trials": total,
+                    "created_at": allocation["created_at"],
+                },
+            )
+            self._persist_locked()
+            LOGGER.info("permit %s trial total set to %s", permit_id, total)
+            return allocation_view(allocation, int(self.state["current_minute"])), 201
+
+    def list_trial_allocations(self) -> dict[str, Any]:
+        with self.lock:
+            current = int(self.state["current_minute"])
+            allocations = [
+                allocation_view(allocation, current)
+                for allocation in sorted(
+                    self.state["trial_allocations"].values(),
+                    key=lambda item: str(item["permit_id"]),
+                )
+            ]
+            return {
+                "schema": SCHEMA_VERSION,
+                "current_minute": current,
+                "last_announced_minute": self.last_announced_minute_locked(),
+                "allocations": allocations,
+            }
+
+    def get_trial_allocation(self, permit_id: str) -> dict[str, Any]:
+        permit_id = validate_trial_id(permit_id, "permit_id")
+        with self.lock:
+            allocation = self.state["trial_allocations"].get(permit_id)
+            if allocation is None:
+                raise ProtocolError(f"no trial allocation for permit {permit_id!r}", 404)
+            return allocation_view(allocation, int(self.state["current_minute"]))
+
+    # --------------------------------------------------------------- granting
+    def grant_trials(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Issue an authorization to one console at the current logical minute.
+
+        The grant is only legal while the service's current logical minute sits
+        inside the permit's still binding half-open interval.  The single valid
+        minute is exactly that current minute.
+        """
+        if not isinstance(payload, dict):
+            raise ProtocolError("trial grant must be a JSON object")
+        request_id = validate_trial_id(
+            first_present(payload, ("request_id", "request", "grant_id")), "request_id"
+        )
+        permit_id = validate_trial_id(
+            first_present(payload, ("permit_id", "license_id", "permit")), "permit_id"
+        )
+        console_id = validate_trial_id(
+            first_present(payload, ("console_id", "console", "station")), "console_id"
+        )
+        count = validate_count(first_present(payload, ("count", "units", "trials")))
+
+        with self.lock:
+            content = canonical_grant_content(
+                request_id=request_id,
+                permit_id=permit_id,
+                console_id=console_id,
+                count=count,
+            )
+            digest = trial_content_digest(content)
+            allocation = self.state["trial_allocations"].get(permit_id)
+            current = int(self.state["current_minute"])
+
+            # Redelivery of an already-issued request replays its original
+            # authorization even if its minute has long passed or it was
+            # returned: a late grant message must never restore usage.
+            for authorization in (allocation or {}).get("authorizations", {}).values():
+                if authorization.get("request_id") == request_id:
+                    if authorization.get("grant_sha256") == digest:
+                        return grant_view(allocation, authorization, current), 200
+                    raise ProtocolError(
+                        f"request id {request_id!r} was already used with different "
+                        "content; reusing it with changed content is rejected",
+                        409,
+                        code="GRANT_CONTENT_CONFLICT",
+                    )
+
+            if allocation is None:
+                raise ProtocolError(
+                    f"permit {permit_id!r} has no trial allocation yet",
+                    409,
+                    code="TRIAL_QUOTA_NOT_SET",
+                )
+            permit = self._permit_binding_locked(permit_id)
+            start, end = self._permit_binding_interval_locked(permit)
+            if not (start <= current < end):
+                raise ProtocolError(
+                    f"trial grants are only issued while the service current "
+                    f"logical minute {current} is inside the binding permit "
+                    f"interval [{start}, {end})",
+                    409,
+                    code="GRANT_NOT_CURRENT_MINUTE",
+                )
+            accounting = allocation_accounting(allocation)
+            if count > accounting["available"]:
+                raise ProtocolError(
+                    f"cannot grant {count} trial(s): only {accounting['available']} "
+                    f"of {accounting['total_trials']} remain grantable "
+                    f"(confirmed_used={accounting['confirmed_used']}, "
+                    f"held={accounting['held']})",
+                    409,
+                    code="INSUFFICIENT_TRIAL_QUOTA",
+                )
+
+            authorization_id = payload.get("authorization_id") or f"AUTH-{request_id}"
+            authorization_id = validate_trial_id(authorization_id, "authorization_id")
+            if any(
+                str(item["authorization_id"]) == authorization_id
+                for item in allocation["authorizations"].values()
+            ):
+                raise ProtocolError(
+                    f"authorization id {authorization_id!r} already exists", 409
+                )
+            authorization = {
+                "authorization_id": authorization_id,
+                "request_id": request_id,
+                "permit_id": permit_id,
+                "console_id": console_id,
+                "count": count,
+                "valid_minute": current,
+                "status": "active",
+                "returned": False,
+                "used": 0,
+                "reported_used": 0,
+                "grant_sha256": digest,
+                "grant_content": content,
+                "created_at": utc_now_iso(),
+                "created_at_epoch": time.time(),
+                "reported_at": None,
+                "returned_at": None,
+                "first_return": None,
+            }
+            allocation["authorizations"][authorization_id] = authorization
+            append_jsonl(
+                self.trial_log,
+                {
+                    "event": "trial_granted",
+                    "authorization_id": authorization_id,
+                    "request_id": request_id,
+                    "permit_id": permit_id,
+                    "console_id": console_id,
+                    "count": count,
+                    "valid_minute": current,
+                    "created_at": authorization["created_at"],
+                },
+            )
+            self._persist_locked()
+            LOGGER.info(
+                "trial grant %s request=%s console=%s count=%s valid_minute=%s",
+                authorization_id, request_id, console_id, count, current,
+            )
+            return grant_view(allocation, authorization, current), 201
+
+    def list_trial_grants(self, permit_id: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            current = int(self.state["current_minute"])
+            rows: list[dict[str, Any]] = []
+            for allocation in self.state["trial_allocations"].values():
+                if permit_id is not None and str(allocation["permit_id"]) != permit_id:
+                    continue
+                for authorization in allocation["authorizations"].values():
+                    rows.append(grant_view(allocation, authorization, current))
+            rows.sort(key=lambda row: (int(row["valid_minute"]), str(row["request_id"])))
+            return {"schema": SCHEMA_VERSION, "grants": rows}
+
+    def get_trial_grant(self, request_id: str) -> dict[str, Any]:
+        request_id = validate_trial_id(request_id, "request_id")
+        with self.lock:
+            current = int(self.state["current_minute"])
+            for allocation in self.state["trial_allocations"].values():
+                for authorization in allocation["authorizations"].values():
+                    if str(authorization["request_id"]) == request_id:
+                        return grant_view(allocation, authorization, current)
+            raise ProtocolError(f"unknown trial grant request {request_id!r}", 404)
+
+    # ------------------------------------------------- uses and confirmed returns
+    def report_trial_usage(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Merge a console's offline usage report into confirmed usage.
+
+        Reports may repeat, arrive late or out of order.  Confirmed usage never
+        decreases and never exceeds the authorization's count, so a duplicated
+        or delayed message is harmless.
+        """
+        if not isinstance(payload, dict):
+            raise ProtocolError("trial usage report must be a JSON object")
+        request_id = validate_trial_id(
+            first_present(payload, ("request_id", "request", "authorization_id")),
+            "request_id",
+        )
+        used = validate_used_units(
+            first_present(payload, ("used_units", "used", "used_count"))
+        )
+        console_id = first_present(payload, ("console_id", "console"))
+        if console_id is not None:
+            console_id = validate_trial_id(console_id, "console_id")
+
+        with self.lock:
+            allocation, authorization = self._find_grant_locked(request_id)
+            if console_id is not None and str(authorization["console_id"]) != console_id:
+                raise ProtocolError(
+                    f"authorization {request_id!r} belongs to console "
+                    f"{authorization['console_id']!r}, not {console_id!r}",
+                    409,
+                    code="WRONG_CONSOLE",
+                )
+            if authorization.get("status") == "returned" or authorization.get("returned"):
+                # Usage after a confirmed return cannot change the settled count;
+                # repeating it is an accepted no-op rather than a resurrection.
+                return grant_view(allocation, authorization, int(self.state["current_minute"]))
+
+            used = min(used, int(authorization["count"]))
+            confirmed = int(authorization.get("used", 0))
+            if used < confirmed:
+                raise ProtocolError(
+                    f"usage report for {request_id!r} would lower confirmed usage "
+                    f"from {confirmed} to {used}; confirmed usage cannot decrease",
+                    409,
+                    code="USAGE_DECREASE",
+                )
+            if used != confirmed:
+                authorization["used"] = used
+                authorization["reported_used"] = used
+                authorization["reported_at"] = utc_now_iso()
+                append_jsonl(
+                    self.trial_log,
+                    {
+                        "event": "trial_usage_reported",
+                        "authorization_id": authorization["authorization_id"],
+                        "request_id": request_id,
+                        "used_units": used,
+                        "reported_at": authorization["reported_at"],
+                    },
+                )
+            self._persist_locked()
+            return grant_view(allocation, authorization, int(self.state["current_minute"]))
+
+    def return_trial_grant(self, request_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Confirm a return: settle unreported usage and release the unused part.
+
+        A return may arrive after the valid minute or while the console is
+        offline.  It settles exactly once: the first confirmed return freezes
+        its result, and every later return message replays that frozen result
+        without touching counters again.
+        """
+        request_id = validate_trial_id(request_id, "request_id")
+        payload = payload if isinstance(payload, dict) else {}
+        used_units = payload.get("used_units")
+        if used_units is not None:
+            used_units = validate_used_units(used_units)
+        console_id = payload.get("console_id")
+        if console_id is not None:
+            console_id = validate_trial_id(console_id, "console_id")
+
+        with self.lock:
+            current = int(self.state["current_minute"])
+            allocation, authorization = self._find_grant_locked(request_id)
+            if console_id is not None and str(authorization["console_id"]) != console_id:
+                raise ProtocolError(
+                    f"authorization {request_id!r} belongs to console "
+                    f"{authorization['console_id']!r}, not {console_id!r}",
+                    409,
+                    code="WRONG_CONSOLE",
+                )
+            if authorization.get("status") == "returned" or authorization.get("returned"):
+                # Repeating the return must release nothing twice and must
+                # return the first stored result.
+                return grant_view(allocation, authorization, current)
+
+            confirmed = int(authorization.get("used", 0))
+            # Unreported usage carried by the offline console's return message
+            # counts too, but confirmed usage never shrinks.
+            settled_used = max(confirmed, used_units if used_units is not None else 0)
+            settled_used = min(settled_used, int(authorization["count"]))
+            released = int(authorization["count"]) - settled_used
+            authorization["used"] = settled_used
+            authorization["status"] = "returned"
+            authorization["returned"] = True
+            authorization["returned_at"] = utc_now_iso()
+            first_return = {
+                "returned_at": authorization["returned_at"],
+                "console_id": str(authorization["console_id"]),
+                "settled_used_units": settled_used,
+                "released_units": released,
+                "confirmed_used_before": confirmed,
+                "reported_used_units": int(authorization.get("reported_used", 0)),
+                "returned_after_valid_minute": current > int(authorization["valid_minute"]),
+            }
+            authorization["first_return"] = first_return
+            append_jsonl(
+                self.trial_log,
+                {
+                    "event": "trial_grant_returned",
+                    "authorization_id": authorization["authorization_id"],
+                    "request_id": request_id,
+                    "settled_used_units": settled_used,
+                    "released_units": released,
+                    "returned_at": authorization["returned_at"],
+                },
+            )
+            self._persist_locked()
+            LOGGER.info(
+                "trial return %s settled_used=%s released=%s",
+                request_id, settled_used, released,
+            )
+            return grant_view(allocation, authorization, current)
+
+    def _find_grant_locked(
+        self, request_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        for allocation in self.state["trial_allocations"].values():
+            for authorization in allocation["authorizations"].values():
+                if str(authorization["request_id"]) == request_id:
+                    return allocation, authorization
+        raise ProtocolError(f"unknown trial grant request {request_id!r}", 404)
+
+
 
     def patrol_register_calibration(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
         with self.lock:
@@ -1395,6 +1795,20 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                 elif path.startswith("/v1/permits/"):
                     permit_id = self._unquote_segment(path.rsplit("/", 1)[1])
                     self._send_json(runtime.get_permit(permit_id))
+                elif path == "/v1/trials/allocations":
+                    self._send_json(runtime.list_trial_allocations())
+                elif path.startswith("/v1/trials/allocations/"):
+                    permit_id = self._unquote_segment(path.rsplit("/", 1)[1])
+                    self._send_json(runtime.get_trial_allocation(permit_id))
+                elif path == "/v1/trials/grants":
+                    from urllib.parse import parse_qs, urlparse
+
+                    query = parse_qs(urlparse(self.path).query)
+                    permit_id = query.get("permit_id", [None])[0]
+                    self._send_json(runtime.list_trial_grants(permit_id))
+                elif path.startswith("/v1/trials/grants/"):
+                    request_id = self._unquote_segment(path.rsplit("/", 1)[1])
+                    self._send_json(runtime.get_trial_grant(request_id))
                 elif path == "/v1/minutes":
                     self._send_json(runtime.list_minutes())
                 elif path.startswith("/v1/minutes/"):
@@ -1471,6 +1885,17 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                 elif path.startswith("/v1/admin/permits/") and path.endswith("/cancel"):
                     permit_id = self._unquote_segment(path.split("/")[4])
                     self._send_json(runtime.cancel_permit(permit_id, payload))
+                elif path == "/v1/admin/trials/allocations":
+                    view, status = runtime.allocate_trials(payload)
+                    self._send_json(view, status)
+                elif path == "/v1/trials/grants":
+                    view, status = runtime.grant_trials(payload)
+                    self._send_json(view, status)
+                elif path == "/v1/trials/reports":
+                    self._send_json(runtime.report_trial_usage(payload))
+                elif path == "/v1/trials/returns":
+                    request_id = validate_trial_id(payload.get("request_id"), "request_id")
+                    self._send_json(runtime.return_trial_grant(request_id, payload))
                 elif path == "/v1/admin/isolation":
                     self._send_json(runtime.register_isolation(payload), 201)
                 elif path.startswith("/v1/admin/reconcile/") and path.endswith("/close"):

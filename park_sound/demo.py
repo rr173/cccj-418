@@ -159,6 +159,52 @@ def wait_url_ok(url: str, path: str, timeout: float = 12.0) -> None:
     raise TimeoutError(f"service {url}{path} not ready: {last_error}")
 
 
+def start_console(
+    root: Path,
+    console_id: str,
+    server_url: str,
+    *,
+    state_dir: Path | None = None,
+    log_suffix: str = "",
+    extra_args: list[str] | None = None,
+) -> tuple[ProcessHandle, str]:
+    state_dir = state_dir or (root / "consoles" / console_id)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    endpoint_path = state_dir / "console-endpoint.json"
+    endpoint_path.unlink(missing_ok=True)
+    log_path = root / "logs" / f"console-{console_id}{log_suffix}.log"
+    command = [
+        sys.executable,
+        "-m",
+        "park_sound.console",
+        "--console-id",
+        console_id,
+        "--server",
+        server_url,
+        "--state-dir",
+        str(state_dir),
+        "--control-host",
+        "127.0.0.1",
+        "--control-port",
+        "0",
+        "--uplink-interval",
+        "0.2",
+        "--request-timeout",
+        "2",
+    ]
+    if extra_args:
+        command.extend(extra_args)
+    console = _spawn(f"console-{console_id}{log_suffix}", command, log_path)
+    try:
+        endpoint = wait_endpoint_file(endpoint_path, console)
+        control_url = str(endpoint["url"])
+        wait_url_ok(control_url, "/control/health")
+    except Exception:
+        console.stop()
+        raise
+    return console, control_url
+
+
 def start_server(root: Path, isolation_wait: float) -> tuple[ProcessHandle, str]:
     log_path = root / "logs" / "server.log"
     command = [
@@ -879,6 +925,370 @@ def run_permit_case(root: Path) -> dict[str, Any]:
             server.stop()
 
 
+def run_trial_case(root: Path) -> dict[str, Any]:
+    """Two independent trial consoles with offline trials, reports and returns.
+
+    Starts the real server plus two real console OS processes.  The scenario
+    proves grant idempotency and content conflict, single-minute console
+    validity, offline trial recording with a console test clock, report merge
+    without rollback, return settling unreported usage, stale grant delivery
+    not restoring usage, console and server restart durability.
+    """
+    server, url = start_server(root, isolation_wait=1.0)
+    handles: list[ProcessHandle] = []
+    try:
+        # One permit event spanning minutes 2..8; minute 0 already announced.
+        post_json(
+            url,
+            "/v1/records",
+            {"records": minute_records("A", 0, value=40) + minute_records("B", 0, value=40)},
+            timeout=5.0,
+        )
+        wait_final(url, 0, timeout=12.0)
+        post_json(url, "/v1/admin/accounts", {"account_id": "sponsor", "quota": 10**6})
+        permit = post_json(
+            url,
+            "/v1/admin/permits",
+            {
+                "permit_id": "PERMIT-LIVE-1",
+                "start_minute": 2,
+                "end_minute": 8,
+                "threshold_db": 60,
+                "account_ids": ["sponsor"],
+            },
+            timeout=5.0,
+        )
+        assert permit["status"] == "approved", permit
+
+        allocated = post_json(
+            url,
+            "/v1/admin/trials/allocations",
+            {"permit_id": "PERMIT-LIVE-1", "total_trials": 8},
+            timeout=5.0,
+        )
+        assert allocated["available"] == 8
+        replay = post_json(
+            url,
+            "/v1/admin/trials/allocations",
+            {"permit_id": "PERMIT-LIVE-1", "total_trials": 8},
+            timeout=5.0,
+        )
+        assert replay["created_at"] == allocated["created_at"]
+        try:
+            post_json(
+                url,
+                "/v1/admin/trials/allocations",
+                {"permit_id": "PERMIT-LIVE-1", "total_trials": 9},
+                timeout=5.0,
+            )
+            raise AssertionError("changing the trial total must be rejected")
+        except ApiError as exc:
+            assert exc.status == 409 and exc.body["code"] == "TRIAL_QUOTA_CONFLICT", exc
+
+        # Start two independent console processes.
+        console_a, control_a = start_console(root, "L1", url, extra_args=["--no-auto-report"])
+        handles.append(console_a)
+        console_b, control_b = start_console(root, "L2", url, extra_args=["--no-auto-report"])
+        handles.append(console_b)
+
+        post_json(url, "/v1/admin/clock", {"minute": 2}, timeout=5.0)
+        grant_a = post_json(
+            url,
+            "/v1/trials/grants",
+            {"request_id": "REQ-A", "permit_id": "PERMIT-LIVE-1", "console_id": "L1", "count": 3},
+            timeout=5.0,
+        )
+        grant_b = post_json(
+            url,
+            "/v1/trials/grants",
+            {"request_id": "REQ-B", "permit_id": "PERMIT-LIVE-1", "console_id": "L2", "count": 2},
+            timeout=5.0,
+        )
+        assert grant_a["valid_minute"] == 2 and grant_b["valid_minute"] == 2
+        # Same request + content replays the original authorization.
+        grant_a_replay = post_json(
+            url,
+            "/v1/trials/grants",
+            {"request_id": "REQ-A", "permit_id": "PERMIT-LIVE-1", "console_id": "L1", "count": 3},
+            timeout=5.0,
+        )
+        assert grant_a_replay["authorization_id"] == grant_a["authorization_id"]
+        allocation = get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=3.0)
+        assert allocation["held"] == 5 and allocation["available"] == 3, allocation
+
+        # Console A adopts its grant, then goes offline with an advanced test
+        # clock at the valid minute 2.
+        post_json(
+            control_a,
+            "/control/clock",
+            {"minute": 2},
+            timeout=3.0,
+        )
+        post_json(control_a, "/control/poll", {}, timeout=3.0)
+        adopted_a = post_json(
+            control_a,
+            "/control/authorization",
+            {
+                "request_id": "REQ-A",
+                "permit_id": "PERMIT-LIVE-1",
+                "count": 3,
+                "valid_minute": 2,
+            },
+            timeout=3.0,
+        )
+        assert adopted_a["restored"] is True, adopted_a
+        post_json(control_a, "/control/disconnect", {}, timeout=3.0)
+        # Offline: two local trials, both durable, both return original receipts.
+        trial_1 = post_json(
+            control_a,
+            "/control/trial",
+            {"operation_id": "OP-A1", "request_id": "REQ-A", "level_db": 62},
+            timeout=3.0,
+        )
+        trial_1_replay = post_json(
+            control_a,
+            "/control/trial",
+            {"operation_id": "OP-A1", "request_id": "REQ-A", "level_db": 62},
+            timeout=3.0,
+        )
+        assert trial_1_replay["replayed"] and trial_1_replay["receipt"] == trial_1["receipt"]
+        try:
+            post_json(
+                control_a,
+                "/control/trial",
+                {"operation_id": "OP-A1", "request_id": "REQ-A", "level_db": 70},
+                timeout=3.0,
+            )
+            raise AssertionError("changed content under the same operation id must be rejected")
+        except ApiError as exc:
+            assert exc.status == 409 and exc.body["code"] == "OPERATION_CONFLICT", exc
+        post_json(
+            control_a,
+            "/control/trial",
+            {"operation_id": "OP-A2", "request_id": "REQ-A", "level_db": 64},
+            timeout=3.0,
+        )
+        state_a = get_json(control_a, "/control/state", timeout=3.0)
+        assert state_a["authorizations"][0]["used"] == 2, state_a
+        assert state_a["link_up"] is False
+
+        # Server still holds the full grant: offline usage is invisible until
+        # reported, and an unreturned authorization never frees its units.
+        allocation = get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=3.0)
+        assert allocation["confirmed_used"] == 0 and allocation["held"] == 5, allocation
+
+        # Console B uses one trial online and reports immediately.
+        post_json(control_b, "/control/clock", {"minute": 2}, timeout=3.0)
+        post_json(
+            control_b,
+            "/control/authorization",
+            {
+                "request_id": "REQ-B",
+                "permit_id": "PERMIT-LIVE-1",
+                "count": 2,
+                "valid_minute": 2,
+            },
+            timeout=3.0,
+        )
+        post_json(control_b, "/control/poll", {}, timeout=3.0)
+        post_json(
+            control_b,
+            "/control/trial",
+            {"operation_id": "OP-B1", "request_id": "REQ-B", "level_db": 58},
+            timeout=3.0,
+        )
+        post_json(control_b, "/control/report", {}, timeout=3.0)
+        wait_until(
+            lambda: get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=2.0)[
+                "confirmed_used"
+            ]
+            == 1,
+            timeout=6.0,
+            message="console B usage reaches the server",
+        )
+
+        # Offline usage cannot be rolled back by a delayed older report.
+        try:
+            post_json(
+                url,
+                "/v1/trials/reports",
+                {"request_id": "REQ-B", "console_id": "L2", "used_units": 0},
+                timeout=3.0,
+            )
+            raise AssertionError("usage rollback must be rejected")
+        except ApiError as exc:
+            assert exc.status == 409 and exc.body["code"] == "USAGE_DECREASE", exc
+
+        # Console B is exhausted (both trials used inside the valid minute).
+        post_json(
+            control_b,
+            "/control/trial",
+            {"operation_id": "OP-B2", "request_id": "REQ-B", "level_db": 59},
+            timeout=3.0,
+        )
+        try:
+            post_json(
+                control_b,
+                "/control/trial",
+                {"operation_id": "OP-B3", "request_id": "REQ-B", "level_db": 60},
+                timeout=3.0,
+            )
+            raise AssertionError("an exhausted authorization must reject new trials")
+        except ApiError as exc:
+            assert exc.status == 409 and exc.body["code"] == "AUTHORIZATION_EXHAUSTED", exc
+
+        # Reconnect console A and report its two offline trials.
+        post_json(control_a, "/control/connect", {}, timeout=3.0)
+        post_json(control_a, "/control/report", {}, timeout=3.0)
+        wait_until(
+            lambda: get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=2.0)[
+                "confirmed_used"
+            ]
+            == 3,
+            timeout=6.0,
+            message="console A offline usage reported after reconnect",
+        )
+
+        # Reconnecting after the valid minute still returns and settles.
+        post_json(url, "/v1/admin/clock", {"minute": 3}, timeout=5.0)
+        post_json(control_b, "/control/clock", {"minute": 3}, timeout=3.0)
+        post_json(control_a, "/control/clock", {"minute": 3}, timeout=3.0)
+        returned_a = post_json(control_a, "/control/return", {"request_id": "REQ-A"}, timeout=5.0)
+        assert returned_a["first_return"]["used_units"] == 2
+        assert returned_a["first_return"]["released_units"] == 1
+        wait_until(
+            lambda: get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=2.0)[
+                "authorizations"
+            ].__len__()
+            == 2,
+            message="allocation visible",
+        )
+        allocation = get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=3.0)
+        auth_a = next(
+            item for item in allocation["authorizations"] if item["request_id"] == "REQ-A"
+        )
+        assert auth_a["returned"] is True and auth_a["used_confirmed"] == 2, auth_a
+        assert allocation["confirmed_used"] == 3 and allocation["held"] == 1, allocation
+        assert allocation["available"] == 4, allocation
+
+        # Console A receives a late delivery of the already-returned grant on a
+        # fresh console process: it is adopted but not usable, and a replay of
+        # the old operation id cannot resurrect a returned authorization.
+        restored = post_json(
+            control_a,
+            "/control/authorization",
+            {"request_id": "REQ-A", "permit_id": "PERMIT-LIVE-1", "count": 3, "valid_minute": 2},
+            timeout=3.0,
+        )
+        assert restored["restored"] is False, restored
+        try:
+            post_json(
+                control_a,
+                "/control/trial",
+                {"operation_id": "OP-A3", "request_id": "REQ-A", "level_db": 66},
+                timeout=3.0,
+            )
+            raise AssertionError("a returned authorization must reject new trials")
+        except ApiError as exc:
+            assert exc.status == 409 and exc.body["code"] == "AUTHORIZATION_RETURNED", exc
+        # Repeating the return replays the first local receipt.
+        repeated = post_json(control_a, "/control/return", {"request_id": "REQ-A"}, timeout=3.0)
+        assert repeated["replayed"] and repeated["first_return"] == returned_a["first_return"]
+
+        # Console B is exhausted (both trials used inside the valid minute)
+        # and returns; its return settles exactly two confirmed units and
+        # releases nothing.
+        post_json(control_b, "/control/report", {}, timeout=3.0)
+        returned_b = post_json(control_b, "/control/return", {"request_id": "REQ-B"}, timeout=5.0)
+        assert returned_b["first_return"]["used_units"] == 2
+        assert returned_b["first_return"]["released_units"] == 0
+        wait_until(
+            lambda: all(
+                item["returned"]
+                for item in get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=2.0)[
+                    "authorizations"
+                ]
+            ),
+            timeout=6.0,
+            message="both returns settled",
+        )
+        allocation = get_json(url, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=3.0)
+        assert allocation["confirmed_used"] == 4, allocation
+        assert allocation["held"] == 0 and allocation["available"] == 4, allocation
+
+        # Restart console A against the same state dir: its test clock and
+        # receipts survive, and the returned authorization stays unusable.
+        old_a = handles[0]
+        old_a.kill()
+        restarted_a, control_a2 = start_console(
+            root,
+            "L1",
+            url,
+            state_dir=root / "consoles" / "L1",
+            log_suffix="-restart",
+            extra_args=["--no-auto-report"],
+        )
+        handles[0] = restarted_a
+        state_a2 = get_json(control_a2, "/control/state", timeout=3.0)
+        assert state_a2["test_clock_minute"] == 3, state_a2
+        assert state_a2["authorizations"][0]["local_status"] == "returned", state_a2
+        replay_after_restart = post_json(
+            control_a2,
+            "/control/trial",
+            {"operation_id": "OP-A1", "request_id": "REQ-A", "level_db": 62},
+            timeout=3.0,
+        )
+        assert replay_after_restart["replayed"] is True
+        assert replay_after_restart["receipt"] == trial_1["receipt"]
+
+        # Restart the server: counters and returned state are unchanged.
+        server.stop()
+        server = None  # type: ignore[assignment]
+        (root / "server" / "endpoint.json").unlink(missing_ok=True)
+        server2, url2 = start_server(root, isolation_wait=1.0)
+        try:
+            wait_url_ok(url2, "/health", timeout=12.0)
+            allocation2 = get_json(url2, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=3.0)
+            assert allocation2["confirmed_used"] == 4
+            assert allocation2["held"] == 0
+            assert allocation2["available"] == 4
+            assert {item["request_id"]: item["returned"] for item in allocation2["authorizations"]} == {
+                "REQ-A": True,
+                "REQ-B": True,
+            }
+            # Repeated return after restart replays the frozen result.
+            replay_return = post_json(
+                url2,
+                "/v1/trials/returns",
+                {"request_id": "REQ-A", "console_id": "L1", "used_units": 0},
+                timeout=3.0,
+            )
+            assert replay_return["first_return"]["settled_used_units"] == 2
+            allocation3 = get_json(url2, "/v1/trials/allocations/PERMIT-LIVE-1", timeout=3.0)
+            assert allocation3["available"] == 4
+        finally:
+            server2.stop()
+
+        return {
+            "case": "trials-two-consoles-offline-report-return-restart",
+            "root": str(root),
+            "permit_id": "PERMIT-LIVE-1",
+            "total_trials": 8,
+            "confirmed_used": 4,
+            "held": 0,
+            "available": 4,
+            "console_a_offline_trials": 2,
+            "console_b_trials": 2,
+            "console_control_urls": {"L1": control_a2, "L2": control_b},
+            "restart_no_rollback": True,
+        }
+    finally:
+        for handle in handles:
+            handle.stop()
+        if server is not None:
+            server.stop()
+
+
 CASES: dict[str, Callable[[Path], dict[str, Any]]] = {
     "autonomous": run_autonomous_case,
     "retransmit": run_retransmit_case,
@@ -886,6 +1296,7 @@ CASES: dict[str, Callable[[Path], dict[str, Any]]] = {
     "custody": run_custody_case,
     "restart": run_restart_case,
     "permit": run_permit_case,
+    "trial": run_trial_case,
 }
 
 
@@ -916,7 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
             parent.mkdir(parents=True, exist_ok=True)
             results = [
                 run_case(name, parent / name)
-                for name in ("autonomous", "retransmit", "no-pending", "custody", "restart", "permit")
+                for name in ("autonomous", "retransmit", "no-pending", "custody", "restart", "permit", "trial")
             ]
             print("[demo] ALL CASES PASSED")
             print(json.dumps(results, ensure_ascii=False, indent=2))
