@@ -98,6 +98,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("permit_id")
     p_cancel.add_argument("--reason", default="administrator cancel")
 
+    # ------------------------------------------------------------- patrol work
+    p_cal = sub.add_parser("calibration-register", help="register a patrol calibration sheet over announced minutes")
+    p_cal.add_argument("--calibration-id", required=True)
+    p_cal.add_argument("--station", required=True, choices=("A", "B", "C"))
+    p_cal.add_argument("--start-minute", type=int, required=True)
+    p_cal.add_argument("--end-minute", type=int, required=True)
+    p_cal.add_argument("--correction-db", type=int, required=True)
+
+    p_withdraw = sub.add_parser("calibration-withdraw", help="withdraw a calibration sheet (repeat returns the first result)")
+    p_withdraw.add_argument("calibration_id")
+    p_withdraw.add_argument("--reason", default="calibrator withdrawal")
+
+    sub.add_parser("calibrations", help="list patrol calibration sheets")
+
+    p_cal_get = sub.add_parser("calibration", help="show one calibration sheet")
+    p_cal_get.add_argument("calibration_id")
+
+    p_alerts = sub.add_parser("alerts", help="query calibrated alert fragments over a half-open second interval")
+    p_alerts.add_argument("--start-minute", type=int, required=True)
+    p_alerts.add_argument("--start-second", type=int, default=0)
+    p_alerts.add_argument("--end-minute", type=int, required=True)
+    p_alerts.add_argument("--end-second", type=int, default=0)
+
+    p_claim = sub.add_parser("claim", help="claim a continuous alerting pending interval for inspection")
+    p_claim.add_argument("--claim-id", required=True)
+    p_claim.add_argument("--start-minute", type=int, required=True)
+    p_claim.add_argument("--start-second", type=int, default=0)
+    p_claim.add_argument("--end-minute", type=int, required=True)
+    p_claim.add_argument("--end-second", type=int, default=0)
+
+    p_return = sub.add_parser("claim-return", help="return a claim; counted/not-counted segments are frozen on first return")
+    p_return.add_argument("claim_id")
+    p_return.add_argument("--inspector", default="patrol")
+
+    sub.add_parser("claims", help="list patrol claims")
+
+    p_claim_get = sub.add_parser("claim-show", help="show one claim with its original content and first return")
+    p_claim_get.add_argument("claim_id")
+
     return parser
 
 
@@ -207,6 +246,92 @@ def main(argv: list[str] | None = None) -> int:
                     server,
                     f"/v1/admin/permits/{args.permit_id}/cancel",
                     {"reason": args.reason},
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "calibration-register":
+            print_json(
+                post_json(
+                    server,
+                    "/v1/patrol/calibrations",
+                    {
+                        "calibration_id": args.calibration_id,
+                        "station": args.station,
+                        "start_minute": args.start_minute,
+                        "end_minute": args.end_minute,
+                        "correction_db": args.correction_db,
+                    },
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "calibration-withdraw":
+            print_json(
+                post_json(
+                    server,
+                    f"/v1/patrol/calibrations/{args.calibration_id}/withdraw",
+                    {"reason": args.reason},
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "calibrations":
+            print_json(get_json(server, "/v1/patrol/calibrations", timeout=args.timeout))
+        elif args.command == "calibration":
+            print_json(
+                get_json(
+                    server,
+                    f"/v1/patrol/calibrations/{args.calibration_id}",
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "alerts":
+            print_json(
+                post_json(
+                    server,
+                    "/v1/patrol/alerts",
+                    {
+                        "interval": {
+                            "start_minute": args.start_minute,
+                            "start_second": args.start_second,
+                            "end_minute": args.end_minute,
+                            "end_second": args.end_second,
+                        }
+                    },
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "claim":
+            print_json(
+                post_json(
+                    server,
+                    "/v1/patrol/claims",
+                    {
+                        "claim_id": args.claim_id,
+                        "interval": {
+                            "start_minute": args.start_minute,
+                            "start_second": args.start_second,
+                            "end_minute": args.end_minute,
+                            "end_second": args.end_second,
+                        },
+                    },
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "claim-return":
+            print_json(
+                post_json(
+                    server,
+                    f"/v1/patrol/claims/{args.claim_id}/return",
+                    {"inspector": args.inspector},
+                    timeout=args.timeout,
+                )
+            )
+        elif args.command == "claims":
+            print_json(get_json(server, "/v1/patrol/claims", timeout=args.timeout))
+        elif args.command == "claim-show":
+            print_json(
+                get_json(
+                    server,
+                    f"/v1/patrol/claims/{args.claim_id}",
                     timeout=args.timeout,
                 )
             )

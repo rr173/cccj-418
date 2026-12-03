@@ -55,6 +55,7 @@ from .permit import (
     validate_business_id,
     validate_quota,
 )
+from .patrol import PatrolService
 from .store import append_jsonl, read_jsonl, write_json_atomic
 
 LOGGER = logging.getLogger("park_sound.server")
@@ -191,6 +192,11 @@ class ServerRuntime:
         self._publisher: threading.Thread | None = None
         self.finals: dict[int, dict[str, Any]] = {}
         self._replay_final_log()
+        # Patrol inspection read model over the immutable final announcements.
+        # It owns its own durable files but runs under this runtime's lock and
+        # only ever reads finals, so calibration can never alter published
+        # announcements or permit settlement.
+        self.patrol = PatrolService(self.data_dir, lambda: self.finals)
         self._ensure_initial_directive(tuple(initial_coverage))
         # Recover permit write-offs for announcements replayed from the final
         # log so a restart can neither miss nor double-charge a minute.
@@ -275,6 +281,8 @@ class ServerRuntime:
                 "final_minutes": sorted(self.finals),
                 "accounts": len(self.state["accounts"]),
                 "permits": len(self.state["permits"]),
+                "calibrations": len(self.patrol.state["calibrations"]),
+                "patrol_claims": len(self.patrol.state["claims"]),
             }
 
     def list_schedule(self, station: str | None = None) -> dict[str, Any]:
@@ -1126,6 +1134,52 @@ class ServerRuntime:
         with self.lock:
             return self.finals.get(validate_minute(minute, "minute"))
 
+    # ==============================================================
+    # Patrol inspections: calibration sheets, calibrated alert view,
+    # claim/return work flow.  This is a read model over finals; it
+    # never mutates announcements, records or permit settlement.
+    # ==============================================================
+
+    def patrol_register_calibration(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        with self.lock:
+            return self.patrol.register_calibration(payload)
+
+    def patrol_withdraw_calibration(
+        self, calibration_id: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.withdraw_calibration(calibration_id, payload)
+
+    def patrol_list_calibrations(self) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.list_calibrations()
+
+    def patrol_get_calibration(self, calibration_id: str) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.get_calibration(calibration_id)
+
+    def patrol_query_alerts(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.query_alerts(payload)
+
+    def patrol_claim(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        with self.lock:
+            return self.patrol.claim(payload)
+
+    def patrol_return_claim(
+        self, claim_id: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.return_claim(claim_id, payload)
+
+    def patrol_list_claims(self) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.list_claims()
+
+    def patrol_get_claim(self, claim_id: str) -> dict[str, Any]:
+        with self.lock:
+            return self.patrol.get_claim(claim_id)
+
     # ------------------------------------------------------------- publication
     def _find_case_locked(self, evidence_id: str) -> dict[str, Any]:
         for case in self.state["cases"]:
@@ -1224,6 +1278,10 @@ class ServerRuntime:
         # minute) before the single atomic state save, so announcement and
         # write-off share one serialized, durable state transition.
         self._settle_due_permits_locked()
+        # Materialize the patrol read model for this exact announcement in the
+        # same serialized transition, so the first reader of the final sees a
+        # consistent patrol state.
+        self.patrol.on_minutes_announced([minute])
         self._persist_locked()
         self._write_final_files_locked(announcement)
         self._write_interim_locked(minute)
@@ -1355,6 +1413,35 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                         self._send_json(announcement)
                 elif path == "/v1/evidence":
                     self._send_json(runtime.list_evidence())
+                elif path == "/v1/patrol/calibrations":
+                    self._send_json(runtime.patrol_list_calibrations())
+                elif path.startswith("/v1/patrol/calibrations/"):
+                    calibration_id = self._unquote_segment(path.rsplit("/", 1)[1])
+                    self._send_json(runtime.patrol_get_calibration(calibration_id))
+                elif path == "/v1/patrol/claims":
+                    self._send_json(runtime.patrol_list_claims())
+                elif path.startswith("/v1/patrol/claims/"):
+                    claim_id = self._unquote_segment(path.rsplit("/", 1)[1])
+                    self._send_json(runtime.patrol_get_claim(claim_id))
+                elif path == "/v1/patrol/alerts":
+                    from urllib.parse import parse_qs, urlparse
+
+                    query = parse_qs(urlparse(self.path).query)
+
+                    def one(name: str) -> Any:
+                        values = query.get(name)
+                        return values[0] if values else None
+
+                    try:
+                        interval = {
+                            "start_minute": int(one("start_minute")),
+                            "start_second": int(one("start_second") or 0),
+                            "end_minute": int(one("end_minute")),
+                            "end_second": int(one("end_second") or 0),
+                        }
+                    except (TypeError, ValueError) as exc:
+                        raise ProtocolError(f"invalid alert query endpoint: {exc}") from exc
+                    self._send_json(runtime.patrol_query_alerts({"interval": interval}))
                 else:
                     self._send_json({"error": "not found", "path": path}, 404)
             except ProtocolError as exc:
@@ -1390,6 +1477,20 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                     evidence_id = path.split("/")[4]
                     reason = str(payload.get("reason", "administrator_close"))
                     self._send_json(runtime.close_reconciliation(evidence_id, reason))
+                elif path == "/v1/patrol/calibrations":
+                    view, status = runtime.patrol_register_calibration(payload)
+                    self._send_json(view, status)
+                elif path.startswith("/v1/patrol/calibrations/") and path.endswith("/withdraw"):
+                    calibration_id = self._unquote_segment(path.split("/")[4])
+                    self._send_json(runtime.patrol_withdraw_calibration(calibration_id, payload))
+                elif path == "/v1/patrol/alerts":
+                    self._send_json(runtime.patrol_query_alerts(payload))
+                elif path == "/v1/patrol/claims":
+                    view, status = runtime.patrol_claim(payload)
+                    self._send_json(view, status)
+                elif path.startswith("/v1/patrol/claims/") and path.endswith("/return"):
+                    claim_id = self._unquote_segment(path.split("/")[4])
+                    self._send_json(runtime.patrol_return_claim(claim_id, payload))
                 else:
                     self._send_json({"error": "not found", "path": path}, 404)
             except ProtocolError as exc:

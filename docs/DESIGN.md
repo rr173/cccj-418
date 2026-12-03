@@ -244,6 +244,60 @@ for each charge row:
   被串行化为完整事务序列。账户/许可的同号同内容重放在锁内先查既有对象，返回原
   对象（200）；改内容返回 409。
 
+## 巡查复核（校准单、校准后告警、领取与交回）
+
+巡查业务在 `park_sound/patrol.py` 的 `PatrolService` 中实现，由 `ServerRuntime`
+在同一把锁内驱动，状态单独持久化为 `patrol-state.json` + `patrol-events.jsonl`。
+它只读取不可变的最终公告 `finals`，因此：校准**不改写原公告**，也不进入许可核销
+所用的任何数值；许可结算与采集语义完全不变。
+
+### 派生秒与证据版本
+
+最终公告每发布一个分钟，发布事务在同一次锁内调用
+`on_minutes_announced([minute])` 物化该分钟 60 个巡查秒。对每个秒：
+
+```text
+对每份覆盖站报告（kind=value）:
+  adjusted[station] = 原 db + correction(station, minute)
+  correction = 覆盖该站该分钟、status=active 的最近登记（sequence 最大）修正量
+  空缺（kind=empty）不参与，任何修正都不会把空缺变成值
+若 adjusted 非空:
+  value    = max(adjusted.values())
+  stations = 全部取得该最大值的站（保留并列）
+  alert    = value >= 70
+否则: 无值、不告警
+```
+
+每个派生秒保存指纹 `sha256(alert,value,stations)` 与单调 `version`：指纹变化时
+`version += 1`。校准登记/撤回只重算其分钟区间内的秒；新公告只重算新分钟。
+
+### 告警片段与待复核
+
+查询区间必须全部落在已公告秒上，否则 409。区间内的连续告警秒（可跨分钟边界）合并
+为半开秒段片段；片段内逐秒给出校准后值、最大站集合和各站校准值。一个告警秒是
+“待复核”，当且仅当不存在任何引用它且 `lapsed_at is null` 的完成记录。
+
+### 领取与交回
+
+- 领取校验区间内每一秒“已公告 + 当前告警 + 仍待复核”，逐秒快照 `(version,value,
+  stations)`；不同单号允许覆盖重叠秒，领取本身不改变待复核状态。
+- 交回逐秒判定：当前版本等于快照版本（等价于自领取起告警标志、值、最大站集合都未
+  变）且仍待复核才计完成，写入 completion；否则按 `no_longer_alert` /
+  `evidence_changed` / `already_completed` 归入未计入。计入与未计入都合并成半开秒段
+  返回，首次结果冻结在 `first_return`，原领取内容保留在 `snapshot`。
+- 重算中一旦某秒指纹变化，该秒所有未失效 completion 立即标记 `lapsed`。即使之后指纹
+  还原（值与最大站变回原样），`lapsed` 也不清除——必须重新领取并交回。相邻秒的告警
+  边界移动若不改变本秒指纹，本秒 completion 不受影响。
+
+### 幂等、并发与恢复
+
+- 校准单与领取单都保存 `content_sha256`：同号同内容重放走原对象（HTTP 200），同号
+  改内容 409；撤回与交回以首次结果为准，重复调用原样返回，适合断线重发。
+- 所有入口与发布线程共用 `ServerRuntime` 的 RLock，公告发布与巡查物化在同一事务内，
+  并发操作等价于某个完整顺序的串行执行。
+- 重启时最终公告从 JSONL 重放，巡查状态从 `patrol-state.json` 整体载入（版本号、
+  lapsed 标记、首次交回均保留），可继续未完成的巡查并查阅历史回执。
+
 ## 失败场景映射
 
 | 故障 | 实现/验证 |
@@ -264,6 +318,7 @@ for each charge row:
 python3 -m unittest discover -s tests -v
 python3 -m park_sound.demo --case all
 python3 -m park_sound.demo --case permit
+python3 -m unittest tests.test_patrol -v
 ```
 
 进程测试会在临时目录中启动真实子进程，并通过实际 HTTP 控制面和数据面验证，而不是只调用内存函数。许可业务另有：

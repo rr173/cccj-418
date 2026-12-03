@@ -31,7 +31,7 @@ python3 -m park_sound.demo --case retransmit
 # 只运行活动用声许可场景（额度/定账/取消/重启）
 python3 -m park_sound.demo --case permit
 
-# 运行完整自动化测试（47 个测试，包含真实子进程场景与许可业务）
+# 运行完整自动化测试（72 个测试，包含真实子进程场景、许可业务与巡查业务）
 python3 -m unittest discover -s tests -v
 ```
 
@@ -46,7 +46,7 @@ make demo
 最近一次完整验证结果：
 
 ```text
-Ran 47 tests in ~24s
+Ran 72 tests in ~31s
 OK
 [demo] ALL CASES PASSED（autonomous/retransmit/no-pending/custody/restart/permit）
 ```
@@ -238,6 +238,13 @@ python3 -m park_sound.admin isolate --station A \
 | `GET` | `/v1/permits` | 全部许可状态摘要 |
 | `GET` | `/v1/permits/<permit_id>` | 许可详情：待结/已结/释放分钟与按账户分列扣款 |
 | `POST` | `/v1/admin/permits/<permit_id>/cancel` | 取消许可（cutoff=max(逻辑分钟,最后公告分钟)+1；重复取消幂等） |
+| `POST` | `/v1/patrol/calibrations` | 登记巡查校准单（同号同内容幂等，改内容 409；区间分钟须已公告） |
+| `POST` | `/v1/patrol/calibrations/<id>/withdraw` | 撤回校准单（重复撤回返回首次结果） |
+| `GET` | `/v1/patrol/calibrations`、`/v1/patrol/calibrations/<id>` | 校准单列表/回执 |
+| `POST`/`GET` | `/v1/patrol/alerts` | 半开区间内的告警片段、每秒校准后值与最大站、待复核秒段 |
+| `POST` | `/v1/patrol/claims` | 领取连续待复核告警秒段（允许重叠；同号同内容幂等，改内容 409） |
+| `POST` | `/v1/patrol/claims/<id>/return` | 交回领取单，返回计入/未计入秒段（重复交回返回首次结果） |
+| `GET` | `/v1/patrol/claims`、`/v1/patrol/claims/<id>` | 领取单列表/回执（含原领取内容与首次交回结果） |
 
 站点本地控制接口（不经过服务器）：
 
@@ -295,6 +302,53 @@ python3 -m park_sound.admin --server http://127.0.0.1:8765 \
 - 可运行验证：`python3 -m unittest tests.test_permit_rules tests.test_permit_business tests.test_permit_process -v`
   与 `python3 -m park_sound.demo --case permit`。
 
+## 巡查复核（校准单、校准后告警、领取与交回）
+
+在最终公告之上增加的巡查业务，是公告的**只读派生模型**：校准只服务巡查，不改原
+公告，也不参与活动许可结算。完整接口契约见 [docs/PATROL_API.md](docs/PATROL_API.md)。
+
+最简流程（分钟 0、1 已最终公告且存在 ≥70 dB 的告警秒）：
+
+```bash
+# 1) 查询告警片段、每秒校准后值/最大站、仍待复核秒段（半开区间，秒端点可精确到秒）
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  alerts --start-minute 0 --start-second 58 --end-minute 1 --end-second 2
+
+# 2) 校准员登记校准单（区间内分钟必须已全部最终公告）；同号同内容重放返回原回执
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  calibration-register --calibration-id CAL-1 --station A \
+  --start-minute 0 --end-minute 2 --correction-db -3
+python3 -m park_sound.admin --server http://127.0.0.1:8765 calibration-withdraw CAL-1
+
+# 3) 巡查员领取一段连续待复核告警时间（允许与其他单号重叠）
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  claim --claim-id JOB-77 --start-minute 0 --start-second 58 \
+  --end-minute 1 --end-second 2
+
+# 4) 现场复核后交回：返回实际计入/未计入的秒段；重复交回永远返回首次结果
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  claim-return JOB-77 --inspector ranger-li
+python3 -m park_sound.admin --server http://127.0.0.1:8765 claim-show JOB-77
+```
+
+核心规则落点：
+
+- **校准不改公告**：有值读数加“覆盖该站该分钟且仍有效的最近登记单”修正量，无单用
+  原值；空缺仍为空缺。每秒在覆盖站校准后读数中取最大值并保留全部并列最大站，
+  ≥70 dB 的连续秒为告警，可跨分钟。
+- **领取只领现存工作**：领取区间每一秒在领取当时都必须已公告、告警且仍待复核；
+  不同单号允许领取重叠时间。
+- **交回按证据版本计数**：领取时快照每秒证据版本；只有自领取起始终告警、值与最大
+  站集合始终相同且仍待复核的秒才计完成，其余秒按 `no_longer_alert` /
+  `evidence_changed` / `already_completed` 给出原因并以秒段返回。
+- **完成失效不可复活**：已完成秒一旦不告警或证据变化即失去覆盖；之后即使还原成原
+  值和原最大站集合也要再复核。仅告警边界移动、本秒证据未变时完成保持有效。
+- **幂等与持久化**：校准单/领取单同号同内容重放返回原对象（200），改内容重用编号
+  返回 409；重复撤回/交回冻结首次结果，原领取内容与首次交回永久可查；状态原子写入
+  `patrol-state.json` 并有 `patrol-events.jsonl` 审计流，重启后继续巡查、回执不丢。
+- 可运行验证：`python3 -m unittest tests.test_patrol -v`（25 个测试，含真实 HTTP 面
+  与重启恢复）。
+
 ## 关键正确性设计
 
 ### 1. 覆盖契约按分钟不可变
@@ -349,17 +403,19 @@ delay = min(retry_cap, retry_base * 2^(failures-1))
 park_sound/
   model.py            # 领域规则、覆盖解析、60 秒聚合、最终公告构造、协议错误
   permit.py           # 活动许可：额度校验、最大流预留可行性、字典序确定性定账
+  patrol.py           # 巡查：校准修正、校准后告警派生、证据版本、领取/交回与失效
   store.py            # 原子 JSON 与 JSONL 持久化
   protocol.py         # HTTP JSON 客户端/健康等待
-  server.py           # 服务器进程、HTTP API、证据对账、顺序 publisher、许可业务、仪表盘
+  server.py           # 服务器进程、HTTP API、证据对账、顺序 publisher、许可业务、巡查业务、仪表盘
   station.py          # 三个独立站点进程共用的代理实现、durable outbox、生成器/控制 API
-  admin.py            # 管理员 CLI（含 account-register/permit-apply/permits/permit-cancel）
+  admin.py            # 管理员 CLI（含 account-register/permit-apply/permits/permit-cancel 与巡查命令）
   demo.py             # 多进程场景编排与题目示例验证（含 permit 场景）
 tests/
   test_core.py        # 采集/聚合纯规则测试
   test_permit_rules.py    # 许可预留可行性与定账纯规则测试
   test_permit_business.py # 许可服务事务 + 真实 HTTP 面测试
   test_permit_process.py  # 许可真实子进程/重启场景测试
+  test_patrol.py          # 巡查校准/告警/领取交回/失效/重启 + 真实 HTTP 面测试
   test_server_runtime.py
   test_process_scenarios.py
 scripts/
@@ -367,4 +423,5 @@ scripts/
 docs/
   DESIGN.md           # 状态机和不变量说明
   PERMIT_API.md       # 活动用声许可接口用法、规则与错误码
+  PATROL_API.md       # 巡查接口用法、规则与错误码
 ```
