@@ -167,6 +167,83 @@ content_sha256
 - 隔离证据 + 有界对账后推断的 `isolation_evidence` 空；
 - 尚未确定的 `pending`，绝不能提前发布为缺失。
 
+## 活动用声许可（额度预留与公告核销）
+
+许可业务与采集侧共用一个 `ServerRuntime` 锁和 `server-state.json`，不另起进程。
+纯规则在 `park_sound/permit.py`，服务事务在 `ServerRuntime` 的
+`accounts/permits` 段，完整 HTTP 契约见 `docs/PERMIT_API.md`。
+
+### 状态对象
+
+```text
+accounts[account_id] = {account_id, quota(非负整数), deducted(实扣),
+                         registered_at, content_sha256}
+permits[permit_id]   = {permit_id, start_minute, end_minute(半开),
+                         threshold_db, account_ids(排序), content_sha256,
+                         created_at, cancel: null | cancel_record,
+                         minutes: { "<m>": {minute, state: pending|settled|released,
+                                             charges[], deductions_by_account, ...} }}
+charge_ledger[]      = {charge_id=charge:<pid>:<m>:<ss>, permit_id, minute, second,
+                         account_id, units=1, db, threshold_db, announcement_sequence}
+permit-events.jsonl  = account_registered / permit_applied / permit_cancelled / minute_settled 审计流
+```
+
+### 时间闸门与唯一性
+
+```text
+K = max(current_minute, max(finals) or current_minute)
+apply 要求 start_minute > current_minute 且 start_minute > last_announced_minute
+cancel effective_minute = K + 1
+```
+
+申请时对所有许可的当前绑定区间 `[start, permit_live_end)` 做半开相交检查；
+`permit_live_end = min(end, cancel.effective_minute)`（未取消即 `end`）。取消释放
+尾部后，被释放的分钟不再参与重叠判断，因此新许可最早可在 `K+1`（= 取消生效点）
+开始。
+
+### 批准：全局预留可行性
+
+每个 `pending` 分钟是一个需求项 `(60, permit.account_ids)`（实现中按许可聚合为
+`60 * pending_count`，与逐分钟等价）；账户容量为 `quota - deducted`。用 Dinic
+最大流判断饱和：
+
+```text
+source -> demand(60*n) -> account(允许集合) -> sink(cap=quota-deducted)
+```
+
+新许可与全部已有未结许可（含已取消许可保留的待结分钟）在同一次求解中；已有预留
+没有持久化固定分摊，所以换账户总是被允许。
+
+### 结算：确定性字典序贪心 + 可行性保持
+
+最终公告在 `_publish_next_locked` 内落 JSONL、入 `finals` 后，于同一次
+`_persist_locked` 前调用 `_settle_due_permits_locked`；任何业务/查询入口进入时还会
+调用 `_sync_settlements_locked` 补齐。对一个到期分钟：
+
+```text
+charge_rows = [s for s in announcement.seconds
+               if s.state == "value" and s.value >= threshold]  # 按秒序
+for each charge row:
+    for account in sorted(permit.account_ids):        # 字典序
+        trial 该账户 +1 实扣
+        remaining = 本分钟剩余收费秒数（不含当前）
+        other     = 所有其他 pending 分钟，每项 60
+        if max_flow(remaining + other, quota - committed) 可行:
+            选定该账户；committed += 1；break
+写 settled、account.deducted += 1、ledger 追加确定性 charge_id
+```
+
+`deducted` 只增；分钟结算后其 60 需求消失，剩余预留自然释放。取消置 `released` 的
+分钟即使公告后到也跳过。
+
+### 恢复与并发
+
+- 构造时 `_replay_final_log` 恢复 `finals`/游标，随后 `_settle_due_permits_locked`
+  对“公告已在、结算未落”的分钟补结并落盘；已结分钟按状态跳过，charge_id 去重。
+- 所有 HTTP 处理器与发布线程都经同一把 `RLock`；`ThreadingHTTPServer` 的并发请求
+  被串行化为完整事务序列。账户/许可的同号同内容重放在锁内先查既有对象，返回原
+  对象（200）；改内容返回 409。
+
 ## 失败场景映射
 
 | 故障 | 实现/验证 |
@@ -186,6 +263,11 @@ content_sha256
 ```bash
 python3 -m unittest discover -s tests -v
 python3 -m park_sound.demo --case all
+python3 -m park_sound.demo --case permit
 ```
 
-进程测试会在临时目录中启动真实子进程，并通过实际 HTTP 控制面和数据面验证，而不是只调用内存函数。
+进程测试会在临时目录中启动真实子进程，并通过实际 HTTP 控制面和数据面验证，而不是只调用内存函数。许可业务另有：
+
+- `tests/test_permit_rules.py`：最大流可行性、字典序贪心定账、阈值边界、请求规范化；
+- `tests/test_permit_business.py`：`ServerRuntime` 事务规则与进程内真实 HTTP 服务（含并发、重启补结）；
+- `tests/test_permit_process.py` + `demo --case permit`：真实 server 子进程完成登记/申请/核销/取消/重启，断言 `acct-a=10, acct-b=121, total=131` 且重启不双扣。

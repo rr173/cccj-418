@@ -11,7 +11,8 @@
 - 每分钟只发布一次包含 60 秒结论的最终公告，并严格按分钟顺序连续输出；
 - 前一分钟未确定时，后一分钟即使已经就绪也只能显示临时状态，不能抢先最终公告；
 - 管理员可登记有界区间的隔离证据；隔离前已落盘但未送出的记录可经重传或可靠 outbox 快照采用，其余秒在有界等待/快照确认后记为有效空缺；
-- 站点 outbox 原子落盘、幂等重传、指数退避（延迟有上限），进程被 `SIGKILL` 后重启会继续发送。
+- 站点 outbox 原子落盘、幂等重传、指数退避（延迟有上限），进程被 `SIGKILL` 后重启会继续发送；
+- **活动用声许可**：管理员以唯一账户号登记非负赞助额度；许可以唯一许可号、半开整数分钟时段、整数分贝阈值和一组已登记账户申请；批准前对新许可与全部已有未结许可的 60 单位/分钟预留做全局最大流可行性校验（未结预留可换账户，已核销扣款不可换）；最终公告可读后按阈值逐秒核销，收费秒按账户号字典序、以“仍能保足本分钟剩余收费秒和所有其他待结分钟”的首个账户定账；取消按 `max(逻辑分钟, 最后公告分钟)+1` 释放尾部；幂等重送、重复取消、并发串行化与进程重启不重不漏。详见 [docs/PERMIT_API.md](docs/PERMIT_API.md)。
 
 ## 快速验证
 
@@ -20,13 +21,17 @@
 ```bash
 cd /workspace
 
-# 运行全部 5 个真实多进程场景（自动启动 1 个 server + 3 个 station）
+# 运行全部 6 个真实多进程场景（自动启动 1 个 server + 3 个 station，
+# 另含仅 server 的活动许可端到端/重启场景）
 python3 -m park_sound.demo --case all
 
 # 只运行题目示例的“待送 9 经重传获胜”分支
 python3 -m park_sound.demo --case retransmit
 
-# 运行完整自动化测试（15 个测试，包含真实子进程场景）
+# 只运行活动用声许可场景（额度/定账/取消/重启）
+python3 -m park_sound.demo --case permit
+
+# 运行完整自动化测试（47 个测试，包含真实子进程场景与许可业务）
 python3 -m unittest discover -s tests -v
 ```
 
@@ -41,9 +46,9 @@ make demo
 最近一次完整验证结果：
 
 ```text
-Ran 16 tests in ~16s
+Ran 47 tests in ~24s
 OK
-[demo] ALL CASES PASSED（autonomous/retransmit/no-pending/custody/restart）
+[demo] ALL CASES PASSED（autonomous/retransmit/no-pending/custody/restart/permit）
 ```
 
 ## 题目示例对应的三个验证分支
@@ -226,6 +231,13 @@ python3 -m park_sound.admin isolate --station A \
 | `GET` | `/v1/announcements` | 已发布最终公告列表 |
 | `GET` | `/v1/interim-announcements` | append-only 临时公告快照流 |
 | `GET` | `/v1/announcements/<m>` | 单分钟最终公告 |
+| `POST` | `/v1/admin/accounts` | 登记赞助账户非负额度（同号同内容幂等，改内容 409） |
+| `GET` | `/v1/accounts` | 全部账户额度/实扣/可用与按许可分列 |
+| `GET` | `/v1/accounts/<account_id>` | 单账户实扣明细与逐收费台账 |
+| `POST` | `/v1/admin/permits` | 申请活动许可（时间闸门、唯一活动、全局预留校验；同号同内容幂等） |
+| `GET` | `/v1/permits` | 全部许可状态摘要 |
+| `GET` | `/v1/permits/<permit_id>` | 许可详情：待结/已结/释放分钟与按账户分列扣款 |
+| `POST` | `/v1/admin/permits/<permit_id>/cancel` | 取消许可（cutoff=max(逻辑分钟,最后公告分钟)+1；重复取消幂等） |
 
 站点本地控制接口（不经过服务器）：
 
@@ -238,6 +250,50 @@ python3 -m park_sound.admin isolate --station A \
 | `POST` | `/control/disconnect` | 模拟站点上行断开（本地 outbox 保留） |
 | `POST` | `/control/connect` | 恢复上行并立即重试 |
 | `POST` | `/control/shutdown` | 优雅停止站点进程 |
+
+## 活动用声许可（赞助额度与核销）
+
+在采集与最终公告之上新增的业务，完整接口契约、错误码与定账算法见
+[docs/PERMIT_API.md](docs/PERMIT_API.md)。最简流程（逻辑分钟与公告分钟均为 0 时，
+许可起点必须 ≥ 1；下例用 10）：
+
+```bash
+# 1) 管理员登记两个赞助账户的非负额度
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  account-register --account-id sponsor-a --quota 60
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  account-register --account-id sponsor-b --quota 200
+
+# 2) 活动前申请许可：半开时段 [10,12)、阈值 60 dB、可出资账户集合
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  permit-apply --permit-id PERMIT-DEMO-1 \
+  --start-minute 10 --end-minute 12 --threshold-db 60 \
+  --accounts sponsor-a,sponsor-b
+
+# 3) 照常采集；分钟 10/11 的最终公告发布后自动按阈值逐秒核销
+python3 -m park_sound.admin --server http://127.0.0.1:8765 permits --permit-id PERMIT-DEMO-1
+python3 -m park_sound.admin --server http://127.0.0.1:8765 accounts --account-id sponsor-a
+
+# 4) 需要提前结束时取消（从 max(逻辑分钟, 最后公告分钟)+1 起释放尾部）
+python3 -m park_sound.admin --server http://127.0.0.1:8765 \
+  permit-cancel PERMIT-DEMO-1 --reason weather
+```
+
+核心规则落点：
+
+- **批准即全局预留校验**：每个待结许可分钟预留 60 单位；在各账户 `quota - 已实扣`
+  容量内，新许可与全部已有未结许可的预留必须能用最大流同时满足。已有许可的未结
+  预留每次申请都重新求解、可换账户，不会被最初方案卡死；已核销扣款固定不可换。
+- **核销只认最终公告**：`value >= threshold_db` 的秒各扣 1，空缺/低于阈值不扣；
+  收费秒按秒序、账户号字典序逐个选择“试定账后仍能为本分钟剩余收费秒和所有其他
+  待结分钟保足出资”的首个账户；分钟核销后只留实扣，预留释放。
+- **时间与取消**：申请起点严格晚于当前逻辑分钟和最后已公告分钟；取消生效点为两者
+  较晚者的下一分钟，尾部释放、生效前分钟即使公告未到也照结；重复取消冻结原结果。
+- **幂等与持久化**：登记/申请同号同内容重送返回原对象，改内容重用编号 409；结算以
+  `(许可号, 分钟)` 幂等并随 `server-state.json` 原子落盘，公告 JSONL 重放 + 启动
+  补结保证重启不漏不重；所有操作在同一把锁上串行，并发结果对应完整先后顺序。
+- 可运行验证：`python3 -m unittest tests.test_permit_rules tests.test_permit_business tests.test_permit_process -v`
+  与 `python3 -m park_sound.demo --case permit`。
 
 ## 关键正确性设计
 
@@ -291,19 +347,24 @@ delay = min(retry_cap, retry_base * 2^(failures-1))
 
 ```text
 park_sound/
-  model.py            # 领域规则、覆盖解析、60 秒聚合、最终公告构造
+  model.py            # 领域规则、覆盖解析、60 秒聚合、最终公告构造、协议错误
+  permit.py           # 活动许可：额度校验、最大流预留可行性、字典序确定性定账
   store.py            # 原子 JSON 与 JSONL 持久化
   protocol.py         # HTTP JSON 客户端/健康等待
-  server.py           # 服务器进程、HTTP API、证据对账、顺序 publisher、仪表盘
+  server.py           # 服务器进程、HTTP API、证据对账、顺序 publisher、许可业务、仪表盘
   station.py          # 三个独立站点进程共用的代理实现、durable outbox、生成器/控制 API
-  admin.py            # 管理员 CLI
-  demo.py             # 多进程场景编排与题目示例验证
+  admin.py            # 管理员 CLI（含 account-register/permit-apply/permits/permit-cancel）
+  demo.py             # 多进程场景编排与题目示例验证（含 permit 场景）
 tests/
-  test_core.py        # 纯规则测试
+  test_core.py        # 采集/聚合纯规则测试
+  test_permit_rules.py    # 许可预留可行性与定账纯规则测试
+  test_permit_business.py # 许可服务事务 + 真实 HTTP 面测试
+  test_permit_process.py  # 许可真实子进程/重启场景测试
   test_server_runtime.py
   test_process_scenarios.py
 scripts/
   run_demo.sh
 docs/
   DESIGN.md           # 状态机和不变量说明
+  PERMIT_API.md       # 活动用声许可接口用法、规则与错误码
 ```

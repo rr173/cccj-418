@@ -76,6 +76,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("interim", help="show append-only interim announcement snapshots")
 
+    # ------------------------------------------------------- event sound permits
+    p_acc = sub.add_parser("account-register", help="register a sponsor account with a non-negative quota")
+    p_acc.add_argument("--account-id", required=True)
+    p_acc.add_argument("--quota", type=int, required=True, help="non-negative integer quota units")
+
+    p_accounts = sub.add_parser("accounts", help="list sponsor accounts or show one account's actual deductions")
+    p_accounts.add_argument("--account-id", default=None)
+
+    p_apply = sub.add_parser("permit-apply", help="apply for an activity sound-use permit")
+    p_apply.add_argument("--permit-id", required=True)
+    p_apply.add_argument("--start-minute", type=int, required=True, help="half-open interval start (exclusive-boundary minute)")
+    p_apply.add_argument("--end-minute", type=int, required=True, help="half-open interval end (exclusive)")
+    p_apply.add_argument("--threshold-db", type=int, required=True, help="integer dB threshold; value seconds at/above charge")
+    p_apply.add_argument("--accounts", type=stations_list, required=True, help="comma-separated registered account numbers")
+
+    p_permits = sub.add_parser("permits", help="list permits or show one permit with pending/settled minutes")
+    p_permits.add_argument("--permit-id", default=None)
+
+    p_cancel = sub.add_parser("permit-cancel", help="cancel a permit; cutoff is max(logical minute, last announced)+1")
+    p_cancel.add_argument("permit_id")
+    p_cancel.add_argument("--reason", default="administrator cancel")
+
     return parser
 
 
@@ -141,6 +163,53 @@ def main(argv: list[str] | None = None) -> int:
                 print_json(get_json(server, f"/v1/announcements/{args.minute}", timeout=args.timeout))
         elif args.command == "interim":
             print_json(get_json(server, "/v1/interim-announcements", timeout=args.timeout))
+        elif args.command == "account-register":
+            payload = {"account_id": args.account_id, "quota": args.quota}
+            print_json(
+                post_json(server, "/v1/admin/accounts", payload, timeout=args.timeout)
+            )
+        elif args.command == "accounts":
+            if args.account_id is None:
+                print_json(get_json(server, "/v1/accounts", timeout=args.timeout))
+            else:
+                print_json(
+                    get_json(
+                        server,
+                        f"/v1/accounts/{args.account_id}",
+                        timeout=args.timeout,
+                    )
+                )
+        elif args.command == "permit-apply":
+            payload = {
+                "permit_id": args.permit_id,
+                "start_minute": args.start_minute,
+                "end_minute": args.end_minute,
+                "threshold_db": args.threshold_db,
+                "account_ids": args.accounts,
+            }
+            print_json(
+                post_json(server, "/v1/admin/permits", payload, timeout=args.timeout)
+            )
+        elif args.command == "permits":
+            if args.permit_id is None:
+                print_json(get_json(server, "/v1/permits", timeout=args.timeout))
+            else:
+                print_json(
+                    get_json(
+                        server,
+                        f"/v1/permits/{args.permit_id}",
+                        timeout=args.timeout,
+                    )
+                )
+        elif args.command == "permit-cancel":
+            print_json(
+                post_json(
+                    server,
+                    f"/v1/admin/permits/{args.permit_id}/cancel",
+                    {"reason": args.reason},
+                    timeout=args.timeout,
+                )
+            )
         return 0
     except ApiError as exc:
         print(f"admin error: {exc}", file=sys.stderr)

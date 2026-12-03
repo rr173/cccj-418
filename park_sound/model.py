@@ -32,9 +32,10 @@ MAX_EVIDENCE_SPAN_MINUTES = 24 * 60
 class ProtocolError(ValueError):
     """A request or persisted domain object violates the protocol."""
 
-    def __init__(self, message: str, status: int = 400):
+    def __init__(self, message: str, status: int = 400, code: str | None = None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def utc_now_iso() -> str:

@@ -43,6 +43,18 @@ from .model import (
     validate_observation,
     validate_station_id,
 )
+from .permit import (
+    RESERVE_UNITS_PER_MINUTE,
+    assign_minute_charges,
+    chargeable_seconds,
+    first_present,
+    parse_permit_request,
+    pending_minute_count,
+    permit_live_end,
+    reservation_feasible,
+    validate_business_id,
+    validate_quota,
+)
 from .store import append_jsonl, read_jsonl, write_json_atomic
 
 LOGGER = logging.getLogger("park_sound.server")
@@ -141,6 +153,7 @@ class ServerRuntime:
         self.evidence_log = self.data_dir / "evidence.jsonl"
         self.final_log = self.data_dir / "final-announcements.jsonl"
         self.interim_log = self.data_dir / "interim-announcements.jsonl"
+        self.permit_log = self.data_dir / "permit-events.jsonl"
         self.state_path = self.data_dir / "server-state.json"
         self.interim_dir.mkdir(parents=True, exist_ok=True)
         self.final_dir.mkdir(parents=True, exist_ok=True)
@@ -159,6 +172,9 @@ class ServerRuntime:
             "records": {},
             "evidence": [],
             "cases": [],
+            "accounts": {},
+            "permits": {},
+            "charge_ledger": [],
         }
         self.state.setdefault("current_minute", self.initial_minute)
         self.state.setdefault("publication_cursor", self.initial_minute)
@@ -166,6 +182,9 @@ class ServerRuntime:
         self.state.setdefault("records", {})
         self.state.setdefault("evidence", [])
         self.state.setdefault("cases", [])
+        self.state.setdefault("accounts", {})
+        self.state.setdefault("permits", {})
+        self.state.setdefault("charge_ledger", [])
 
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -173,6 +192,14 @@ class ServerRuntime:
         self.finals: dict[int, dict[str, Any]] = {}
         self._replay_final_log()
         self._ensure_initial_directive(tuple(initial_coverage))
+        # Recover permit write-offs for announcements replayed from the final
+        # log so a restart can neither miss nor double-charge a minute.
+        recovered = self._settle_due_permits_locked()
+        if recovered:
+            self._persist_locked()
+            LOGGER.warning(
+                "recovered %d settled permit minute(s) after restart", len(recovered)
+            )
 
     # ------------------------------------------------------------------ setup
     def _replay_final_log(self) -> None:
@@ -244,7 +271,10 @@ class ServerRuntime:
                 "time": utc_now_iso(),
                 "current_minute": self.state["current_minute"],
                 "cursor": self.state["publication_cursor"],
+                "last_announced_minute": (max(self.finals) if self.finals else None),
                 "final_minutes": sorted(self.finals),
+                "accounts": len(self.state["accounts"]),
+                "permits": len(self.state["permits"]),
             }
 
     def list_schedule(self, station: str | None = None) -> dict[str, Any]:
@@ -490,6 +520,542 @@ class ServerRuntime:
         with self.lock:
             return {"evidence": list(self.state["evidence"]), "cases": list(self.state["cases"])}
 
+    # ==============================================================
+    # Activity sound-use permits: sponsor accounts, reservations,
+    # deterministic settlement from final announcements, cancellation.
+    # ==============================================================
+
+    def last_announced_minute_locked(self) -> int | None:
+        """The greatest minute with a readable final announcement.
+
+        Publication is contiguous, so ``max(finals)`` is exactly the last
+        announced minute; replay restores the same set after a restart.
+        """
+        return max(self.finals) if self.finals else None
+
+    def _clock_cutoff_locked(self) -> int:
+        """K = max(current logical minute, last announced minute)."""
+        current = int(self.state["current_minute"])
+        announced = self.last_announced_minute_locked()
+        return max(current, announced if announced is not None else current)
+
+    # ---------------------------------------------------------- sponsor accounts
+    def register_account(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Register a non-negative quota under a unique account number.
+
+        Same number + same canonical content replays the original object
+        (HTTP 200); reusing the number with changed content is a conflict.
+        """
+        if not isinstance(payload, dict):
+            raise ProtocolError("account registration must be a JSON object")
+        with self.lock:
+            self._sync_settlements_locked()
+
+            account_id = validate_business_id(
+                first_present(
+                    payload,
+                    ("account_id", "account_number", "account", "id"),
+                ),
+                "account_id",
+            )
+            quota = validate_quota(
+                first_present(
+                    payload,
+                    ("quota", "quota_units", "credit", "balance", "amount"),
+                )
+            )
+            canonical = {"account_id": account_id, "quota": quota}
+            digest = hashlib.sha256(
+                json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+
+            existing = self.state["accounts"].get(account_id)
+            if existing is not None:
+                if existing.get("content_sha256") == digest:
+                    return self.account_view(existing), 200
+                raise ProtocolError(
+                    f"account number {account_id!r} is already registered with "
+                    f"quota {existing.get('quota')}; reusing it with different "
+                    "content is rejected",
+                    409,
+                    code="ACCOUNT_CONTENT_CONFLICT",
+                )
+
+            record = {
+                "account_id": account_id,
+                "quota": quota,
+                "deducted": 0,
+                "registered_at": utc_now_iso(),
+                "content_sha256": digest,
+            }
+            self.state["accounts"][account_id] = record
+            append_jsonl(
+                self.permit_log,
+                {
+                    "event": "account_registered",
+                    "account_id": account_id,
+                    "quota": quota,
+                    "registered_at": record["registered_at"],
+                },
+            )
+            self._persist_locked()
+            LOGGER.info("sponsor account %s registered with quota %s", account_id, quota)
+            return self.account_view(record), 201
+
+    def account_view(self, account: dict[str, Any]) -> dict[str, Any]:
+        """Derived read model: quota, actual deductions and per-permit split."""
+        account_id = str(account["account_id"])
+        charges = [
+            dict(row)
+            for row in self.state["charge_ledger"]
+            if row.get("account_id") == account_id
+        ]
+        by_permit: dict[str, dict[str, Any]] = {}
+        for row in charges:
+            bucket = by_permit.setdefault(
+                str(row["permit_id"]),
+                {"permit_id": str(row["permit_id"]), "deducted": 0, "charge_seconds": 0},
+            )
+            bucket["deducted"] += int(row.get("units", 1))
+            bucket["charge_seconds"] += 1
+        deducted = int(account.get("deducted", 0))
+        quota = int(account["quota"])
+        return {
+            "account_id": account_id,
+            "quota": quota,
+            "deducted": deducted,
+            "available": quota - deducted,
+            "registered_at": account.get("registered_at"),
+            "charge_count": len(charges),
+            "by_permit": [by_permit[key] for key in sorted(by_permit)],
+            "charges": charges,
+        }
+
+    def list_accounts(self) -> dict[str, Any]:
+        with self.lock:
+            self._sync_settlements_locked()
+            accounts = [
+                self.account_view(self.state["accounts"][aid])
+                for aid in sorted(self.state["accounts"])
+            ]
+            return {
+                "schema": SCHEMA_VERSION,
+                "current_minute": self.state["current_minute"],
+                "last_announced_minute": self.last_announced_minute_locked(),
+                "accounts": accounts,
+            }
+
+    def get_account(self, account_id: str) -> dict[str, Any]:
+        account_id = validate_business_id(account_id, "account_id")
+        with self.lock:
+            self._sync_settlements_locked()
+            account = self.state["accounts"].get(account_id)
+            if account is None:
+                raise ProtocolError(f"unknown sponsor account {account_id!r}", 404)
+            return self.account_view(account)
+
+    # ------------------------------------------------------------- permit apply
+    def apply_permit(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Validate, globally check reservation feasibility and approve."""
+        if not isinstance(payload, dict):
+            raise ProtocolError("permit application must be a JSON object")
+        request = parse_permit_request(payload)
+        permit_id = request["permit_id"]
+
+        with self.lock:
+            # Any final announcement already readable must be written off before
+            # the new application's capacity decision.
+            self._sync_settlements_locked()
+
+            existing = self.state["permits"].get(permit_id)
+            if existing is not None:
+                if existing.get("content_sha256") == request["content_sha256"]:
+                    # Successful application redelivered with identical content:
+                    # return the original permit resource without re-approving.
+                    return self.permit_view(existing), 200
+                raise ProtocolError(
+                    f"permit number {permit_id!r} was already used with different "
+                    "content; reusing the number with changed content is rejected",
+                    409,
+                    code="PERMIT_CONTENT_CONFLICT",
+                )
+
+            for account_id in request["account_ids"]:
+                if account_id not in self.state["accounts"]:
+                    raise ProtocolError(
+                        f"fundable account {account_id!r} is not registered; "
+                        "register the account before applying for a permit",
+                        400,
+                        code="UNKNOWN_ACCOUNT",
+                    )
+
+            current_minute = int(self.state["current_minute"])
+            announced_minute = self.last_announced_minute_locked()
+            start = request["start_minute"]
+            if start <= current_minute:
+                raise ProtocolError(
+                    f"permit start_minute {start} must be strictly later than the "
+                    f"service current logical minute {current_minute}",
+                    409,
+                    code="START_NOT_FUTURE",
+                )
+            if announced_minute is not None and start <= announced_minute:
+                raise ProtocolError(
+                    f"permit start_minute {start} must be strictly later than the "
+                    f"last announced minute {announced_minute}",
+                    409,
+                    code="START_BEFORE_LAST_ANNOUNCED",
+                )
+
+            # At most one binding event permit at any minute: the new half-open
+            # interval must not overlap the currently binding interval of any
+            # other permit (cancellation has already shrunk its tail).
+            for other in self.state["permits"].values():
+                other_start = int(other["start_minute"])
+                other_end = permit_live_end(other)
+                if start < other_end and other_start < request["end_minute"]:
+                    raise ProtocolError(
+                        f"permit {permit_id!r} interval "
+                        f"[{start}, {request['end_minute']}) overlaps the binding "
+                        f"interval [{other_start}, {other_end}) of permit "
+                        f"{other['permit_id']!r}; only one active event permit is "
+                        "allowed at a time",
+                        409,
+                        code="PERMIT_OVERLAP",
+                    )
+
+            # Global simultaneous-reservation check.  Settled deductions are
+            # fixed capacity usage; every pending minute (new and existing,
+            # including cancelled permits' retained minutes) needs 60 units
+            # from its own permit's allowed accounts.  Existing reservations
+            # are re-solved together, so they may freely switch accounts.
+            demands: list[tuple[int, list[str]]] = []
+            for other in self.state["permits"].values():
+                pending = pending_minute_count(other)
+                if pending:
+                    demands.append(
+                        (RESERVE_UNITS_PER_MINUTE * pending, list(other["account_ids"]))
+                    )
+            new_minutes = request["end_minute"] - request["start_minute"]
+            demands.append(
+                (RESERVE_UNITS_PER_MINUTE * new_minutes, request["account_ids"])
+            )
+            capacities = {
+                account_id: int(account["quota"]) - int(account.get("deducted", 0))
+                for account_id, account in self.state["accounts"].items()
+            }
+            if not reservation_feasible(demands, capacities):
+                required = sum(units for units, _ in demands)
+                raise ProtocolError(
+                    "permit cannot be approved: after settled deductions the "
+                    "registered accounts cannot simultaneously reserve "
+                    f"{required} units for all pending permit minutes "
+                    f"(new permit needs {RESERVE_UNITS_PER_MINUTE * new_minutes})",
+                    409,
+                    code="INSUFFICIENT_RESERVATION",
+                )
+
+            now = utc_now_iso()
+            permit = {
+                "permit_id": permit_id,
+                "start_minute": start,
+                "end_minute": request["end_minute"],
+                "threshold_db": request["threshold_db"],
+                "account_ids": request["account_ids"],
+                "content_sha256": request["content_sha256"],
+                "created_at": now,
+                "cancel": None,
+                "minutes": {
+                    str(minute): {"minute": minute, "state": "pending"}
+                    for minute in range(start, request["end_minute"])
+                },
+            }
+            self.state["permits"][permit_id] = permit
+            append_jsonl(
+                self.permit_log,
+                {
+                    "event": "permit_applied",
+                    "permit_id": permit_id,
+                    "start_minute": start,
+                    "end_minute": request["end_minute"],
+                    "threshold_db": request["threshold_db"],
+                    "account_ids": request["account_ids"],
+                    "reserved_units": RESERVE_UNITS_PER_MINUTE * new_minutes,
+                    "created_at": now,
+                },
+            )
+            self._persist_locked()
+            LOGGER.info(
+                "permit %s approved interval=[%s,%s) threshold=%s accounts=%s",
+                permit_id, start, request["end_minute"],
+                request["threshold_db"], ",".join(request["account_ids"]),
+            )
+            return self.permit_view(permit), 201
+
+    # ----------------------------------------------------------------- cancel
+    def cancel_permit(self, permit_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        permit_id = validate_business_id(permit_id, "permit_id")
+        payload = payload if isinstance(payload, dict) else {}
+        with self.lock:
+            self._sync_settlements_locked()
+            permit = self.state["permits"].get(permit_id)
+            if permit is None:
+                raise ProtocolError(f"unknown permit {permit_id!r}", 404)
+
+            if permit.get("cancel") is not None:
+                # Repeated cancellation must not move the cutoff or restore the
+                # released interval: return the original cancellation result.
+                return self.permit_view(permit)
+
+            cutoff = self._clock_cutoff_locked()
+            effective_minute = cutoff + 1
+            cancel_record = {
+                "cancelled_at": utc_now_iso(),
+                "reason": str(payload.get("reason", "administrator cancellation")),
+                "current_minute": int(self.state["current_minute"]),
+                "last_announced_minute": self.last_announced_minute_locked(),
+                "effective_minute": effective_minute,
+            }
+            released: list[int] = []
+            for minute in range(int(permit["start_minute"]), int(permit["end_minute"])):
+                entry = permit["minutes"][str(minute)]
+                if minute >= effective_minute and entry.get("state") == "pending":
+                    entry["state"] = "released"
+                    entry["released_at"] = cancel_record["cancelled_at"]
+                    released.append(minute)
+            cancel_record["released_minutes"] = released
+            permit["cancel"] = cancel_record
+
+            append_jsonl(
+                self.permit_log,
+                {"event": "permit_cancelled", "permit_id": permit_id, **cancel_record},
+            )
+            self._persist_locked()
+            LOGGER.info(
+                "permit %s cancelled; cutoff minute=%s effective=%s released=%s",
+                permit_id, cutoff, effective_minute, released,
+            )
+            return self.permit_view(permit)
+
+    # ------------------------------------------------------------- permit views
+    def permit_view(self, permit: dict[str, Any]) -> dict[str, Any]:
+        start = int(permit["start_minute"])
+        end = int(permit["end_minute"])
+        entries = [permit["minutes"][str(m)] for m in range(start, end)]
+        pending_minutes = [
+            {"minute": int(entry["minute"]), "reserved_units": RESERVE_UNITS_PER_MINUTE}
+            for entry in entries
+            if entry.get("state") == "pending"
+        ]
+        released_minutes = [
+            int(entry["minute"]) for entry in entries if entry.get("state") == "released"
+        ]
+        settled_minutes: list[dict[str, Any]] = []
+        totals_by_account: dict[str, int] = {}
+        total_deducted = 0
+        total_charged_seconds = 0
+        for entry in entries:
+            if entry.get("state") != "settled":
+                continue
+            by_account = {
+                str(account): int(units)
+                for account, units in (entry.get("deductions_by_account") or {}).items()
+            }
+            for account, units in by_account.items():
+                totals_by_account[account] = totals_by_account.get(account, 0) + units
+                total_deducted += units
+            total_charged_seconds += int(entry.get("charge_count", len(entry.get("charges", []))))
+            settled_minutes.append(
+                {
+                    "minute": int(entry["minute"]),
+                    "state": "settled",
+                    "settled_at": entry.get("settled_at"),
+                    "announcement_sequence": entry.get("announcement_sequence"),
+                    "charge_count": int(entry.get("charge_count", len(entry.get("charges", [])))),
+                    "deductions_by_account": dict(sorted(by_account.items())),
+                    "charges": list(entry.get("charges", [])),
+                }
+            )
+        settled_minutes.sort(key=lambda item: item["minute"])
+
+        cancel = permit.get("cancel")
+        if cancel is not None:
+            status = "cancelled"
+        elif pending_minutes or released_minutes:
+            # Released minutes only exist after cancellation; without cancel every
+            # non-settled entry is pending.
+            status = "approved" if pending_minutes else "completed"
+        else:
+            status = "completed"
+
+        return {
+            "schema": SCHEMA_VERSION,
+            "permit_id": str(permit["permit_id"]),
+            "status": status,
+            "start_minute": start,
+            "end_minute": end,
+            "interval": [start, end],
+            "threshold_db": int(permit["threshold_db"]),
+            "account_ids": list(permit["account_ids"]),
+            "created_at": permit.get("created_at"),
+            "cancel": cancel,
+            "summary": {
+                "total_minutes": end - start,
+                "pending_minutes": len(pending_minutes),
+                "settled_minutes": len(settled_minutes),
+                "released_minutes": len(released_minutes),
+                "charged_seconds": total_charged_seconds,
+                "total_deducted": total_deducted,
+                "deductions_by_account": dict(sorted(totals_by_account.items())),
+            },
+            "pending_minutes": pending_minutes,
+            "settled_minutes": settled_minutes,
+            "released_minutes": released_minutes,
+        }
+
+    def list_permits(self) -> dict[str, Any]:
+        with self.lock:
+            self._sync_settlements_locked()
+            views = [self.permit_view(permit) for permit in self.state["permits"].values()]
+            views.sort(key=lambda view: (view["start_minute"], view["end_minute"], view["permit_id"]))
+            return {
+                "schema": SCHEMA_VERSION,
+                "current_minute": self.state["current_minute"],
+                "last_announced_minute": self.last_announced_minute_locked(),
+                "permits": views,
+            }
+
+    def get_permit(self, permit_id: str) -> dict[str, Any]:
+        permit_id = validate_business_id(permit_id, "permit_id")
+        with self.lock:
+            self._sync_settlements_locked()
+            permit = self.state["permits"].get(permit_id)
+            if permit is None:
+                raise ProtocolError(f"unknown permit {permit_id!r}", 404)
+            return self.permit_view(permit)
+
+    # ----------------------------------------------------- settlement machinery
+    def _sync_settlements_locked(self) -> int:
+        """Settle every due pending minute; persist is the caller's job.
+
+        Returns the number of minutes newly settled.  Public operations call
+        this before reading/deciding so that a final announcement which is
+        already readable is always counted, even if the publisher thread has
+        not ticked since it became visible.
+        """
+        settled = self._settle_due_permits_locked()
+        if settled:
+            self._persist_locked()
+        return len(settled)
+
+    def _settle_due_permits_locked(self) -> list[dict[str, Any]]:
+        """Settle all pending permit minutes whose final announcement exists.
+
+        Minutes in a cancelled permit's released tail stay untouched even when
+        their announcement later arrives.  Settlement is keyed by
+        ``(permit_id, minute)`` and persisted in server-state.json, so replay
+        after restart never double-charges.
+        """
+        summaries: list[dict[str, Any]] = []
+        for permit in self.state["permits"].values():
+            start = int(permit["start_minute"])
+            end = int(permit["end_minute"])
+            for minute in range(start, end):
+                entry = permit["minutes"].get(str(minute))
+                if not isinstance(entry, dict) or entry.get("state") != "pending":
+                    continue
+                announcement = self.finals.get(minute)
+                if announcement is None:
+                    continue
+                summaries.append(self._settle_permit_minute_locked(permit, minute, announcement))
+        return summaries
+
+    def _settle_permit_minute_locked(
+        self,
+        permit: dict[str, Any],
+        minute: int,
+        announcement: dict[str, Any],
+    ) -> dict[str, Any]:
+        charge_rows = chargeable_seconds(announcement, int(permit["threshold_db"]))
+
+        # Every other pending minute (other permits and later minutes of this
+        # same permit) still needs its full 60-unit reservation while this
+        # minute's actual charges are being booked one second at a time.
+        other_demands: list[tuple[int, list[str]]] = []
+        for other in self.state["permits"].values():
+            for entry in other["minutes"].values():
+                if not isinstance(entry, dict) or entry.get("state") != "pending":
+                    continue
+                if other is permit and int(entry.get("minute", -1)) == minute:
+                    continue
+                other_demands.append(
+                    (RESERVE_UNITS_PER_MINUTE, list(other["account_ids"]))
+                )
+
+        quotas = {
+            account_id: int(account["quota"])
+            for account_id, account in self.state["accounts"].items()
+        }
+        deducted = {
+            account_id: int(account.get("deducted", 0))
+            for account_id, account in self.state["accounts"].items()
+        }
+        assignments = assign_minute_charges(
+            charge_seconds=charge_rows,
+            account_ids=list(permit["account_ids"]),
+            quotas=quotas,
+            deducted=deducted,
+            other_demands=other_demands,
+        )
+
+        settled_at = utc_now_iso()
+        by_account: dict[str, int] = {}
+        for assignment in assignments:
+            account_id = assignment["account_id"]
+            account = self.state["accounts"][account_id]
+            account["deducted"] = int(account.get("deducted", 0)) + 1
+            by_account[account_id] = by_account.get(account_id, 0) + 1
+            charge_id = (
+                f"charge:{permit['permit_id']}:{minute}:{assignment['second']:02d}"
+            )
+            self.state["charge_ledger"].append(
+                {
+                    "charge_id": charge_id,
+                    "permit_id": str(permit["permit_id"]),
+                    "minute": minute,
+                    "second": int(assignment["second"]),
+                    "account_id": account_id,
+                    "units": 1,
+                    "db": int(assignment["db"]),
+                    "threshold_db": int(permit["threshold_db"]),
+                    "announcement_sequence": announcement.get("sequence"),
+                    "settled_at": settled_at,
+                }
+            )
+
+        entry = permit["minutes"][str(minute)]
+        entry["state"] = "settled"
+        entry["settled_at"] = settled_at
+        entry["announcement_sequence"] = announcement.get("sequence")
+        entry["charges"] = assignments
+        entry["charge_count"] = len(assignments)
+        entry["deductions_by_account"] = dict(sorted(by_account.items()))
+
+        summary = {
+            "event": "minute_settled",
+            "permit_id": str(permit["permit_id"]),
+            "minute": minute,
+            "charge_count": len(assignments),
+            "deductions_by_account": dict(sorted(by_account.items())),
+            "settled_at": settled_at,
+        }
+        append_jsonl(self.permit_log, summary)
+        LOGGER.info(
+            "permit %s minute %s settled: %d charge second(s), by account=%s",
+            permit["permit_id"], minute, len(assignments), by_account,
+        )
+        return summary
+
     # ------------------------------------------------------------------ views
     def minute_numbers_locked(self) -> list[int]:
         numbers = {
@@ -654,6 +1220,10 @@ class ServerRuntime:
         append_jsonl(self.final_log, announcement)
         self.finals[minute] = announcement
         self.state["publication_cursor"] = minute + 1
+        # Settle any permit minutes whose final is now readable (including this
+        # minute) before the single atomic state save, so announcement and
+        # write-off share one serialized, durable state transition.
+        self._settle_due_permits_locked()
         self._persist_locked()
         self._write_final_files_locked(announcement)
         self._write_interim_locked(minute)
@@ -732,6 +1302,18 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
 
             return urlparse(self.path).path.rstrip("/") or "/"
 
+        @staticmethod
+        def _unquote_segment(segment: str) -> str:
+            from urllib.parse import unquote
+
+            return unquote(segment)
+
+        def _send_error(self, exc: ProtocolError) -> None:
+            body: dict[str, Any] = {"error": str(exc)}
+            if getattr(exc, "code", None):
+                body["code"] = exc.code
+            self._send_json(body, exc.status)
+
         def do_GET(self) -> None:  # noqa: N802
             try:
                 path = self._path()
@@ -745,6 +1327,16 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                     query = parse_qs(urlparse(self.path).query)
                     station = query.get("station", [None])[0]
                     self._send_json(runtime.list_schedule(station))
+                elif path == "/v1/accounts":
+                    self._send_json(runtime.list_accounts())
+                elif path.startswith("/v1/accounts/"):
+                    account_id = self._unquote_segment(path.rsplit("/", 1)[1])
+                    self._send_json(runtime.get_account(account_id))
+                elif path == "/v1/permits":
+                    self._send_json(runtime.list_permits())
+                elif path.startswith("/v1/permits/"):
+                    permit_id = self._unquote_segment(path.rsplit("/", 1)[1])
+                    self._send_json(runtime.get_permit(permit_id))
                 elif path == "/v1/minutes":
                     self._send_json(runtime.list_minutes())
                 elif path.startswith("/v1/minutes/"):
@@ -766,7 +1358,7 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                 else:
                     self._send_json({"error": "not found", "path": path}, 404)
             except ProtocolError as exc:
-                self._send_json({"error": str(exc)}, exc.status)
+                self._send_error(exc)
             except (ValueError, KeyError) as exc:
                 self._send_json({"error": f"invalid route parameter: {exc}"}, 400)
             except Exception:  # noqa: BLE001
@@ -783,6 +1375,15 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                     self._send_json(runtime.add_schedule(payload), 201)
                 elif path == "/v1/admin/clock":
                     self._send_json(runtime.advance_clock(payload))
+                elif path == "/v1/admin/accounts":
+                    view, status = runtime.register_account(payload)
+                    self._send_json(view, status)
+                elif path == "/v1/admin/permits":
+                    view, status = runtime.apply_permit(payload)
+                    self._send_json(view, status)
+                elif path.startswith("/v1/admin/permits/") and path.endswith("/cancel"):
+                    permit_id = self._unquote_segment(path.split("/")[4])
+                    self._send_json(runtime.cancel_permit(permit_id, payload))
                 elif path == "/v1/admin/isolation":
                     self._send_json(runtime.register_isolation(payload), 201)
                 elif path.startswith("/v1/admin/reconcile/") and path.endswith("/close"):
@@ -792,7 +1393,7 @@ def build_handler(runtime: ServerRuntime) -> type[BaseHTTPRequestHandler]:
                 else:
                     self._send_json({"error": "not found", "path": path}, 404)
             except ProtocolError as exc:
-                self._send_json({"error": str(exc)}, exc.status)
+                self._send_error(exc)
             except Exception:  # noqa: BLE001
                 LOGGER.exception("POST failed")
                 self._send_json({"error": "internal server error"}, 500)

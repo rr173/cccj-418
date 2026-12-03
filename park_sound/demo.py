@@ -688,12 +688,204 @@ def run_autonomous_case(root: Path) -> dict[str, Any]:
         }
 
 
+def run_permit_case(root: Path) -> dict[str, Any]:
+    """Event permit business over real server processes (no stations needed).
+
+    Drives the new account/permit HTTP API end to end: quota registration with
+    idempotent replay and content conflict, permit approval with global
+    reservation feasibility, overlap rejection, cancellation cutoff driven by
+    the logical clock, deterministic threshold/lexicographic settlement from
+    final announcements, a released tail minute that is never billed, and a
+    server process restart proving durable exactly-once write-offs.
+    """
+    server, url = start_server(root, isolation_wait=1.0)
+    restarted = False
+    try:
+        # Minute 0 finalizes first and establishes last_announced_minute = 0.
+        post_json(
+            url,
+            "/v1/records",
+            {"records": minute_records("A", 0, value=40) + minute_records("B", 0, value=40)},
+            timeout=5.0,
+        )
+        wait_final(url, 0, timeout=12.0)
+
+        # Sponsor accounts: a has a tiny quota, b carries the bulk.
+        acc_a = post_json(url, "/v1/admin/accounts", {"account_id": "acct-a", "quota": 10})
+        acc_b = post_json(url, "/v1/admin/accounts", {"account_id": "acct-b", "quota": 240})
+        assert acc_a["account_id"] == "acct-a" and acc_a["available"] == 10
+
+        # Same number + same content replays the original object.
+        acc_a_replay = post_json(
+            url, "/v1/admin/accounts", {"account_id": "acct-a", "quota": 10}
+        )
+        assert acc_a_replay["registered_at"] == acc_a["registered_at"]
+        # Changed content under the same number is rejected.
+        try:
+            post_json(url, "/v1/admin/accounts", {"account_id": "acct-a", "quota": 999})
+            raise AssertionError("account quota change must be rejected")
+        except ApiError as exc:
+            assert exc.status == 409, exc
+
+        permit_payload = {
+            "permit_id": "PERMIT-DEMO-1",
+            "start_minute": 2,
+            "end_minute": 6,  # half-open: minutes 2,3,4,5
+            "threshold_db": 60,
+            "account_ids": ["acct-b", "acct-a"],  # wire order is unordered
+        }
+        permit = post_json(url, "/v1/admin/permits", permit_payload, timeout=5.0)
+        assert permit["status"] == "approved"
+        assert permit["account_ids"] == ["acct-a", "acct-b"]
+        assert permit["summary"]["pending_minutes"] == 4
+
+        permit_replay = post_json(url, "/v1/admin/permits", permit_payload, timeout=5.0)
+        assert permit_replay["created_at"] == permit["created_at"]
+        try:
+            post_json(
+                url,
+                "/v1/admin/permits",
+                {**permit_payload, "threshold_db": 61},
+                timeout=5.0,
+            )
+            raise AssertionError("permit content reuse with changed threshold must be rejected")
+        except ApiError as exc:
+            assert exc.status == 409, exc
+
+        # Overlapping second permit is forbidden while the first is binding.
+        try:
+            post_json(
+                url,
+                "/v1/admin/permits",
+                {
+                    "permit_id": "PERMIT-DEMO-OVERLAP",
+                    "start_minute": 3,
+                    "end_minute": 5,
+                    "threshold_db": 60,
+                    "account_ids": ["acct-a"],
+                },
+                timeout=5.0,
+            )
+            raise AssertionError("overlapping permit must be rejected")
+        except ApiError as exc:
+            assert exc.status == 409 and exc.body.get("code") == "PERMIT_OVERLAP", exc
+
+        # Logical clock advances to 4 while announcements only reach minute 0.
+        post_json(url, "/v1/admin/clock", {"minute": 4}, timeout=5.0)
+        cancelled = post_json(
+            url,
+            f"/v1/admin/permits/PERMIT-DEMO-1/cancel",
+            {"reason": "rain delay; event ends after minute 4"},
+            timeout=5.0,
+        )
+        # K = max(C=4, L=0) = 4 -> cancellation effective minute 5 releases m5.
+        assert cancelled["cancel"]["effective_minute"] == 5, cancelled["cancel"]
+        assert cancelled["released_minutes"] == [5], cancelled["released_minutes"]
+        assert [m["minute"] for m in cancelled["pending_minutes"]] == [2, 3, 4]
+        # Repeated cancel returns the frozen cutoff without expanding the interval.
+        cancelled_again = post_json(
+            url, f"/v1/admin/permits/PERMIT-DEMO-1/cancel", {"reason": "repeat"}
+        )
+        assert cancelled_again["cancel"]["effective_minute"] == 5
+        assert cancelled_again["cancel"]["reason"] == "rain delay; event ends after minute 4"
+
+        # Build the announcement stream: m1 is a bridge; m2 has 11 chargeable
+        # seconds (0..9 at 70, sec10 exactly 60, sec11 at 59 below threshold);
+        # m3/m4 are fully loud (60 each); m5 is loud too but released.
+        records = minute_records("A", 1, value=10) + minute_records("B", 1, value=10)
+        overrides = {second: 70 for second in range(10)}
+        overrides[10] = 60
+        overrides[11] = 59
+        m2 = minute_records("A", 2, value=30, overrides=overrides)
+        m2 += minute_records("B", 2, value=30, overrides=overrides)
+        records += m2
+        for minute in (3, 4, 5):
+            records += minute_records("A", minute, value=80)
+            records += minute_records("B", minute, value=80)
+        post_json(url, "/v1/records", {"records": records}, timeout=10.0)
+
+        # The publisher is contiguous; waiting for minute 5 means 1..5 announced
+        # and the settlement hook has written off minutes 2,3,4.
+        wait_final(url, 5, timeout=20.0)
+        wait_until(
+            lambda: get_json(url, "/v1/permits/PERMIT-DEMO-1", timeout=2.0)[
+                "summary"
+            ]["settled_minutes"]
+            == 3,
+            timeout=15.0,
+            message="permit minutes 2,3,4 settled",
+        )
+
+        settled_permit = get_json(url, "/v1/permits/PERMIT-DEMO-1", timeout=2.0)
+        settled = {item["minute"]: item for item in settled_permit["settled_minutes"]}
+        assert sorted(settled) == [2, 3, 4], settled.keys()
+        assert settled[2]["charge_count"] == 11
+        assert settled[2]["deductions_by_account"] == {"acct-a": 10, "acct-b": 1}
+        assert [
+            (row["second"], row["account_id"]) for row in settled[2]["charges"]
+        ] == [(second, "acct-a") for second in range(10)] + [(10, "acct-b")]
+        assert settled[3]["deductions_by_account"] == {"acct-b": 60}
+        assert settled[4]["deductions_by_account"] == {"acct-b": 60}
+        assert settled_permit["released_minutes"] == [5]
+        assert settled_permit["summary"]["deductions_by_account"] == {
+            "acct-a": 10,
+            "acct-b": 121,
+        }
+        assert settled_permit["summary"]["total_deducted"] == 131
+
+        alpha_view = get_json(url, "/v1/accounts/acct-a", timeout=2.0)
+        beta_view = get_json(url, "/v1/accounts/acct-b", timeout=2.0)
+        assert alpha_view["deducted"] == 10 and alpha_view["available"] == 0
+        assert beta_view["deducted"] == 121 and beta_view["available"] == 119
+        assert alpha_view["charge_count"] == 10 and beta_view["charge_count"] == 121
+
+        # Restart the real server process against the same data directory.
+        server.stop()
+        server = None  # type: ignore[assignment]
+        endpoint = root / "server" / "endpoint.json"
+        endpoint.unlink(missing_ok=True)
+        server2, url2 = start_server(root, isolation_wait=1.0)
+        restarted = True
+        try:
+            wait_url_ok(url2, "/health", timeout=12.0)
+            restarted_permit = get_json(url2, "/v1/permits/PERMIT-DEMO-1", timeout=3.0)
+            assert restarted_permit["summary"]["total_deducted"] == 131
+            assert restarted_permit["summary"]["deductions_by_account"] == {
+                "acct-a": 10,
+                "acct-b": 121,
+            }
+            assert len(restarted_permit["settled_minutes"]) == 3
+            alpha2 = get_json(url2, "/v1/accounts/acct-a", timeout=3.0)
+            beta2 = get_json(url2, "/v1/accounts/acct-b", timeout=3.0)
+            assert alpha2["deducted"] == 10 and beta2["deducted"] == 121
+            assert alpha2["charge_count"] == 10 and beta2["charge_count"] == 121
+            # Final log on disk still has exactly one announcement per minute.
+            assert final_minutes_on_disk(root) == [0, 1, 2, 3, 4, 5]
+        finally:
+            server2.stop()
+
+        return {
+            "case": "event-permit-quota-settlement-cancel-restart",
+            "root": str(root),
+            "permit_id": "PERMIT-DEMO-1",
+            "settled_minutes": [2, 3, 4],
+            "released_minutes": [5],
+            "deductions_by_account": {"acct-a": 10, "acct-b": 121},
+            "total_deducted": 131,
+            "restart_no_double_charge": True,
+        }
+    finally:
+        if server is not None:
+            server.stop()
+
+
 CASES: dict[str, Callable[[Path], dict[str, Any]]] = {
     "autonomous": run_autonomous_case,
     "retransmit": run_retransmit_case,
     "no-pending": run_no_pending_case,
     "custody": run_custody_case,
     "restart": run_restart_case,
+    "permit": run_permit_case,
 }
 
 
@@ -724,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
             parent.mkdir(parents=True, exist_ok=True)
             results = [
                 run_case(name, parent / name)
-                for name in ("autonomous", "retransmit", "no-pending", "custody", "restart")
+                for name in ("autonomous", "retransmit", "no-pending", "custody", "restart", "permit")
             ]
             print("[demo] ALL CASES PASSED")
             print(json.dumps(results, ensure_ascii=False, indent=2))
