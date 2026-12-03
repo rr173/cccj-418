@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "park-sound-observation"
+version = "1.0.0"
+description = "Three-process park sound sampling, isolation evidence and ordered minute announcements"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+park-sound-server = "park_sound.server:main"
+park-sound-station = "park_sound.station:main"
+park-sound-admin = "park_sound.admin:main"
+
+[tool.setuptools]
+packages = ["park_sound"]
